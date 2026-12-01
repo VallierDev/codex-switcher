@@ -32,6 +32,7 @@ interface AppSettings {
     proxy_threshold_5h: number;
     proxy_threshold_weekly: number;
     proxy_free_guard: number;
+    proxy_threshold_switch_active_sessions?: boolean;
     notify_on_switch: boolean;
     inject_switch_message: boolean;
     quota_refresh_enabled: boolean;
@@ -590,6 +591,25 @@ export function Proxy() {
                         />
                         <span className="threshold-unit">%</span>
                     </div>
+                </div>
+                <div className="setting-item">
+                    <div className="setting-info">
+                        <span className="setting-label">达到阈值时连进行中的会话也切走</span>
+                        <span className="setting-desc">默认关闭：当前账号还有进行中的会话时以上下文为准，不提前切号，用到上游限额再切，避免会话中途换号丢失缓存、按全价重算上下文。开启后阈值一定生效，但进行中的会话会丢缓存。</span>
+                    </div>
+                    <label className="toggle">
+                        <input
+                            type="checkbox"
+                            checked={settings?.proxy_threshold_switch_active_sessions ?? false}
+                            onChange={async e => {
+                                if (!settings) return;
+                                const updated = { ...settings, proxy_threshold_switch_active_sessions: e.target.checked };
+                                setSettings(updated);
+                                await invoke('update_settings', { settings: updated });
+                            }}
+                        />
+                        <span className="toggle-slider"></span>
+                    </label>
                 </div>
             </div>
 

@@ -1059,6 +1059,8 @@ export const englishReplacements: readonly (readonly [string, string])[] = [
   ["选预设自动填 base_url，贴 API Key 即可。也支持","Choose a preset to fill base_url automatically, then paste the API key. Also supports"],
   ["余额查询策略","Balance query strategy"],
   ["不拉取","Do not fetch"],
+  ["达到阈值时连进行中的会话也切走","Switch active sessions too when a threshold is reached"],
+  ["默认关闭：当前账号还有进行中的会话时以上下文为准，不提前切号，用到上游限额再切，避免会话中途换号丢失缓存、按全价重算上下文。开启后阈值一定生效，但进行中的会话会丢缓存。","Off by default: while the current account still has active sessions, context comes first. It does not switch early and waits for the upstream limit, so a session does not lose its cache and pay full price for its context mid-conversation. When on, thresholds always apply, but active sessions lose their cache."],
   ["自动探测","Auto-detect"],
   ["余额查询已设为「不拉取」","Quota fetching is set to Do not fetch"],
   ["登录 platform.stepfun.com 后复制 Oasis-Token，也可粘贴 Cookie header","Sign in to platform.stepfun.com and copy Oasis-Token or a Cookie header"],

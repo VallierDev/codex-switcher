@@ -2666,6 +2666,11 @@ fn pick_next_account(state: &ProxyState) -> PickResult {
 // 预防性切号 / 封号检测 / 切号执行
 // ────────────────────────────────────────────────────────────────
 
+/// 阈值命中时，是否因当前号仍有活跃会话而推迟预切（以上下文为准，等 429 再切）。
+fn threshold_defers_for_session(has_active_session: bool, switch_active_sessions: bool) -> bool {
+    has_active_session && !switch_active_sessions
+}
+
 fn should_preemptive_switch(state: &ProxyState) -> bool {
     let store = match state.store.lock() {
         Ok(s) => s,
@@ -2728,9 +2733,20 @@ fn should_preemptive_switch(state: &ProxyState) -> bool {
     // 再切才划算（撞 429 时 affinity 也会被 invalidate，行为一致），并且能榨出
     // 当前号最后那一点额度。
     let has_active_session = state.session_affinity.has_active_binding_to(current_id);
+    let switch_active_sessions = store.settings.proxy_threshold_switch_active_sessions;
+    let defer_for_session = || {
+        if threshold_defers_for_session(has_active_session, switch_active_sessions) {
+            return true;
+        }
+        if has_active_session {
+            // 用户选择阈值优先：作废绑定，进行中的会话下一轮也换号。
+            state.session_affinity.invalidate_account(current_id);
+        }
+        false
+    };
 
     if is_free && fg > 0.0 && quota.five_hour_left < fg {
-        if has_active_session {
+        if defer_for_session() {
             return false;
         }
         println!(
@@ -2740,7 +2756,7 @@ fn should_preemptive_switch(state: &ProxyState) -> bool {
         return true;
     }
     if t5h > 0.0 && quota.five_hour_left < t5h {
-        if has_active_session {
+        if defer_for_session() {
             return false;
         }
         println!(
@@ -2750,7 +2766,7 @@ fn should_preemptive_switch(state: &ProxyState) -> bool {
         return true;
     }
     if tw > 0.0 && quota.weekly_left < tw {
-        if has_active_session {
+        if defer_for_session() {
             return false;
         }
         println!("[Proxy] 周阈值触发: {:.0}% < {:.0}%", quota.weekly_left, tw);
@@ -9927,6 +9943,16 @@ fn error_response(status: StatusCode, message: &str) -> Response<ProxyBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threshold_switch_respects_active_session_preference() {
+        // 默认以上下文为准：有活跃会话时推迟预切。
+        assert!(threshold_defers_for_session(true, false));
+        assert!(!threshold_defers_for_session(false, false));
+        // 阈值优先：有活跃会话也照切。
+        assert!(!threshold_defers_for_session(true, true));
+        assert!(!crate::account::AppSettings::default().proxy_threshold_switch_active_sessions);
+    }
 
     async fn assert_rewritten_request_headers_roundtrip(original_len: usize, body: Bytes) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

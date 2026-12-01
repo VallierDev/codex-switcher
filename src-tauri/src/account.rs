@@ -76,6 +76,11 @@ pub struct AppSettings {
     #[serde(default)]
     pub proxy_free_guard: u8,
 
+    /// 低于阈值时连进行中的会话也切走。默认 false：当前号仍承载活跃会话时以上下文为准，
+    /// 不预切，等 429 再切，避免会话中途换号丢 prompt cache（下一轮全价重算上下文）。
+    #[serde(default)]
+    pub proxy_threshold_switch_active_sessions: bool,
+
     /// 切号时发送 macOS 系统通知
     #[serde(default)]
     pub notify_on_switch: bool,
@@ -299,6 +304,7 @@ impl Default for AppSettings {
             proxy_threshold_5h: 0,
             proxy_threshold_weekly: 0,
             proxy_free_guard: 0,
+            proxy_threshold_switch_active_sessions: false,
             notify_on_switch: false,
             inject_switch_message: false,
             switch_mode: default_switch_mode(),
