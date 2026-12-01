@@ -3303,7 +3303,7 @@ pub(crate) fn priority_subscription_account(store: &AccountStore) -> Option<&acc
         && account.text_auto_switch_enabled
         && !account.is_banned && !account.is_token_invalid && !account.is_logged_out
         && !quota.desktop_gate.as_ref().is_some_and(usage::DesktopUsageGate::workspace_blocked)
-        && quota.has_rate_limit_quota()
+        && quota.has_rate_limit_quota_at(chrono::Utc::now().timestamp())
         && !anchor_text_reserve_reached(store, &account.id))
         .then_some(account)
 }
@@ -7435,6 +7435,17 @@ mod tests {
         quota.credits_balance = Some(10.0);
         assert!(priority_subscription_account(&store).is_none());
         assert_eq!(score_candidate_accounts(&store)[0].0, "plus");
+        // 5H 到点但缓存还停留在 reset 前：优先号立即视为恢复。
+        {
+            let q = store.accounts.get_mut("pro").unwrap().cached_quota.as_mut().unwrap();
+            q.five_hour_reset_at = Some(Utc::now().timestamp() - 1);
+            q.updated_at = Utc::now() - chrono::Duration::minutes(10);
+        }
+        assert_eq!(priority_subscription_account(&store).map(|a| a.id.as_str()), Some("pro"));
+        // reset 之后才抓到的 0%（非锚号用尽、429 标记、或锚号被 Codex.app 直接用光）是真耗尽。
+        // 锚号正常只会降到预留线，由 anchor_text_reserve_reached 在 reset_at 到点后放行。
+        store.accounts.get_mut("pro").unwrap().cached_quota.as_mut().unwrap().updated_at = Utc::now();
+        assert!(priority_subscription_account(&store).is_none());
         store.accounts.get_mut("pro").unwrap().cached_quota.as_mut().unwrap().five_hour_left = 1.0;
         assert_eq!(score_candidate_accounts(&store)[0].0, "pro");
         store.settings.priority_account_id = None;

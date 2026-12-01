@@ -747,6 +747,30 @@ impl CachedQuota {
         }
         self.has_rate_limit_quota() || self.has_spendable_credits()
     }
+
+    /// 同 `has_rate_limit_quota`，但把「reset_at 已过、缓存抓取早于 reset_at」的耗尽窗口
+    /// 视为已恢复：优先号到点即可切回，不必等下一轮额度轮询。若上游仍限流，429 会
+    /// 把它打进冷却并回退其它账号。
+    pub fn has_rate_limit_quota_at(&self, now: i64) -> bool {
+        if self
+            .desktop_gate
+            .as_ref()
+            .is_some_and(crate::usage::DesktopUsageGate::workspace_blocked)
+        {
+            return false;
+        }
+        let fetched = self.updated_at.timestamp();
+        let refilled = |left: f64, reset_at: Option<i64>| {
+            left > 0.0 || reset_at.is_some_and(|at| at <= now && fetched < at)
+        };
+        let plan = self.plan_type.to_lowercase();
+        let five_ok = refilled(self.five_hour_left, self.five_hour_reset_at);
+        if plan == "free" || plan == "unknown" {
+            five_ok
+        } else {
+            five_ok && refilled(self.weekly_left, self.weekly_reset_at)
+        }
+    }
 }
 
 fn default_five_hour_label() -> String {
@@ -807,6 +831,11 @@ fn codex_switcher_home_dir() -> PathBuf {
         return PathBuf::from(path);
     }
 
+    // 单测绝不能落到真实 home：曾有测试切号时覆盖了 ~/.codex/auth.json。
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("codex-switcher-test-home-{}", std::process::id()));
+
+    #[allow(unreachable_code)]
     dirs::home_dir().expect("无法获取用户目录")
 }
 
