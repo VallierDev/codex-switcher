@@ -1059,6 +1059,8 @@ export const englishReplacements: readonly (readonly [string, string])[] = [
   ["选预设自动填 base_url，贴 API Key 即可。也支持","Choose a preset to fill base_url automatically, then paste the API key. Also supports"],
   ["余额查询策略","Balance query strategy"],
   ["不拉取","Do not fetch"],
+  ["自动探测","Auto-detect"],
+  ["余额查询已设为「不拉取」","Quota fetching is set to Do not fetch"],
   ["登录 platform.stepfun.com 后复制 Oasis-Token，也可粘贴 Cookie header","Sign in to platform.stepfun.com and copy Oasis-Token or a Cookie header"],
   ["登录 platform.xiaomimimo.com 后，从 Network 复制 Cookie header","Sign in to platform.xiaomimimo.com and copy the Cookie header from Network"],
   ["该凭证只用于查询 Step Plan 额度，不会参与模型请求；实际调用仍使用上面的 Step API Key。","This credential is only used to query Step Plan quota. Model requests still use the Step API key above."],

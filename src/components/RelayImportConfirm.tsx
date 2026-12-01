@@ -103,9 +103,11 @@ export function RelayImportConfirm() {
               <tr>
                 <td style={{ color: '#6b7280', padding: '4px 8px 4px 0', verticalAlign: 'top' }}>Usage</td>
                 <td style={{ padding: '4px 0' }}>
-                  {pending.usage_preset
-                    ? <code>{pending.usage_preset}</code>
-                    : <span style={{ color: '#9ca3af' }}>不拉取</span>}
+                  {pending.usage_preset === 'none'
+                    ? <span style={{ color: '#9ca3af' }}>不拉取</span>
+                    : pending.usage_preset && pending.usage_preset !== 'auto'
+                      ? <code>{pending.usage_preset}</code>
+                      : <span style={{ color: '#9ca3af' }}>自动探测</span>}
                 </td>
               </tr>
             </tbody>

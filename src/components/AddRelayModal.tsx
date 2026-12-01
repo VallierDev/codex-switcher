@@ -255,7 +255,7 @@ function Step2Form(props: Step2Props) {
                         <option value="kimi_coding">kimi_coding · Kimi 编程套餐 5H / 7D</option>
                         <option value="mimo_token_plan">mimo_token_plan · 需 Cookie</option>
                         <option value="stepfun_plan">stepfun_plan · Step Plan 控制台 Token</option>
-                        <option value="">不拉取</option>
+                        <option value="none">不拉取</option>
                     </select>
                 </div>
 

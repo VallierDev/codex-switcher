@@ -9,7 +9,8 @@
  *   - "stepfun_plan": StepFun 控制台 Oasis-Token → QueryStepPlanRateLimit
  *   - null: 不拉余额（中转站没标准 usage 接口时用）
  *
- * 加新条目时：除非中转站确实暴露 OpenAI 兼容的 /v1/usage，否则 usage_preset 用 null。
+ * 加新条目时：除非中转站确实暴露 OpenAI 兼容的 /v1/usage，否则 usage_preset 用 null（自动探测）；
+ * 明确不查余额用 'none'。
  */
 export interface RelayPreset {
     /** 内部唯一标识（不展示） */

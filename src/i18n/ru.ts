@@ -1068,6 +1068,8 @@ const replacements: Replacement[] = [
   ['选预设自动填 base_url，贴 API Key 即可。也支持', 'Выберите пресет, base_url заполнится автоматически, затем вставьте API Key. Также поддерживается'],
   ['余额查询策略', 'Стратегия проверки баланса'],
   ['不拉取', 'Не запрашивать'],
+  ['自动探测', 'Автоопределение'],
+  ['余额查询已设为「不拉取」', 'Для запроса баланса выбрано «Не запрашивать»'],
   ['登录 platform.stepfun.com 后复制 Oasis-Token，也可粘贴 Cookie header', 'Войдите на platform.stepfun.com и скопируйте Oasis-Token; можно вставить и Cookie header'],
   ['登录 platform.xiaomimimo.com 后，从 Network 复制 Cookie header', 'Войдите на platform.xiaomimimo.com и скопируйте Cookie header из Network'],
   ['该凭证只用于查询 Step Plan 额度，不会参与模型请求；实际调用仍使用上面的 Step API Key。', 'Эти данные нужны только для проверки квоты Step Plan и не участвуют в запросах к моделям; реальные вызовы используют Step API Key выше.'],

@@ -740,11 +740,12 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
                                 <label htmlFor="relay-usage">余额查询策略</label>
                                 <select
                                     id="relay-usage"
-                                    value={relayUsagePreset ?? ''}
+                                    value={relayUsagePreset ?? 'auto'}
                                     onChange={e => setRelayUsagePreset(e.target.value || null)}
                                     disabled={relaySubmitting}
                                 >
-                                    <option value="">不拉取</option>
+                                    <option value="auto">自动探测（推荐 · new-api / sub2api 都能识别）</option>
+                                    <option value="none">不拉取</option>
                                     <option value="openai_compat">openai_compat (GET /v1/usage)</option>
                                     <option value="glm_zhipu">glm_zhipu (GLM 自家 quota 接口)</option>
                                     <option value="kimi_coding">kimi_coding (Kimi 编程套餐 5H / 7D)</option>

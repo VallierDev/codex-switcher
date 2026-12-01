@@ -941,7 +941,7 @@ fn bulk_import_accounts(
 /// 添加中转站账号（手动表单 / deep link 共用）。
 ///
 /// `base_url` 必须是 `http(s)://` 完整 URL；保存时尾斜杠会被去除。
-/// `usage_preset` 命中内置 fetcher 名（如 `"openai_compat"`），None=不拉 usage。
+/// `usage_preset` 命中内置 fetcher 名（如 `"openai_compat"`）；`"none"`=不拉 usage，None/`"auto"`=自动探测。
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn add_relay_account(
@@ -1106,7 +1106,7 @@ fn update_relay_model_map(
 
 /// 主动刷新中转站账号的余额（用户点 UI 刷新按钮时调）。
 ///
-/// 仅 Relay 类型可用。fetcher 由 `relay_usage_preset` 字段选定；为空时默认 `openai_compat`。
+/// 仅 Relay 类型可用。fetcher 由 `relay_usage_preset` 字段选定；为空或 `"auto"` 时自动探测，`"none"` 不拉取。
 #[tauri::command]
 async fn refresh_relay_usage(
     state: State<'_, AppState>,
@@ -1135,6 +1135,10 @@ async fn refresh_relay_usage(
         let usage_cookie = acc.relay_usage_cookie.clone();
         (base, key, preset, usage_cookie)
     };
+
+    if preset.as_deref() == Some("none") {
+        return Err("余额查询已设为「不拉取」".to_string());
+    }
 
     // "auto" 或缺省 → 探测：先 new-api dashboard，再 openai_compat；
     // 探测命中后把策略写回 acc.relay_usage_preset，下次直接走对应 fetcher。
