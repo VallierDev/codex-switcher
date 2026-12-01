@@ -87,6 +87,10 @@ pub struct AppSettings {
     /// Prefer other eligible accounts; use the phone anchor as the last automatic fallback.
     #[serde(default = "default_true")]
     pub protect_session_anchor: bool,
+    /// Automatic text routing never spends the phone anchor below this percent of
+    /// any window, so Codex.app (which checks the anchor's own usage) stays usable.
+    #[serde(default = "default_session_anchor_text_reserve")]
+    pub session_anchor_text_reserve_percent: u8,
 
     /// 切号时注入消息到 Codex 对话（实验性）
     #[serde(default)]
@@ -229,6 +233,10 @@ fn default_remote_mode() -> String {
     "off".to_string()
 }
 
+fn default_session_anchor_text_reserve() -> u8 {
+    3
+}
+
 fn default_switch_mode() -> String {
     "auto".to_string()
 }
@@ -295,6 +303,7 @@ impl Default for AppSettings {
             inject_switch_message: false,
             switch_mode: default_switch_mode(),
             protect_session_anchor: true,
+            session_anchor_text_reserve_percent: default_session_anchor_text_reserve(),
             quota_refresh_enabled: false,
             quota_refresh_interval: default_quota_refresh_interval(),
             quota_refresh_batch: default_quota_refresh_batch(),
@@ -461,6 +470,13 @@ pub struct Account {
     /// 绑死单机，跨机同步该字段无意义）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_session_anchor: bool,
+    /// Automatic pools only; manual and strict routing remain explicit.
+    #[serde(default = "default_true")]
+    pub text_auto_switch_enabled: bool,
+    #[serde(default = "default_true")]
+    pub image_auto_switch_enabled: bool,
+    #[serde(default)]
+    pub routing_prefs_revision: u64,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -1438,6 +1454,9 @@ impl AccountStore {
             relay_protocol: None,
             relay_category: None,
             is_session_anchor: false,
+            text_auto_switch_enabled: true,
+            image_auto_switch_enabled: true,
+            routing_prefs_revision: 0,
         };
 
         self.accounts.insert(id.clone(), account.clone());
@@ -1506,6 +1525,9 @@ impl AccountStore {
             relay_protocol,
             relay_category,
             is_session_anchor: false,
+            text_auto_switch_enabled: true,
+            image_auto_switch_enabled: true,
+            routing_prefs_revision: 0,
         };
 
         self.accounts.insert(id.clone(), account.clone());
@@ -1556,6 +1578,9 @@ impl AccountStore {
             relay_protocol: None,
             relay_category: None,
             is_session_anchor: false,
+            text_auto_switch_enabled: true,
+            image_auto_switch_enabled: true,
+            routing_prefs_revision: 0,
         };
 
         self.accounts.insert(id, account.clone());

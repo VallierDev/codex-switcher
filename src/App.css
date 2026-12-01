@@ -153,11 +153,12 @@ body {
 }
 
 .app-header {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 16px 24px;
+  gap: 20px;
+  padding: 14px 24px;
   background: var(--bg-secondary);
   border-bottom: 1px solid var(--border-color);
 }
@@ -242,6 +243,8 @@ body {
   flex: 0 0 auto;
 }
 
+.header-actions .btn { white-space: nowrap; }
+
 .language-picker {
   position: relative;
   flex: 0 0 auto;
@@ -267,6 +270,9 @@ body {
   background: var(--hover-bg);
   border-color: var(--primary-color);
 }
+
+.language-picker-trigger.with-label { width: auto; min-width: 132px; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 8px 12px; height: 38px; color: var(--text-primary); }
+.language-picker-name { font-size: 13px; font-weight: 500; }
 
 .language-picker-menu {
   position: absolute;
@@ -316,10 +322,18 @@ body {
   padding: 4px;
   border-radius: 8px;
   border: 1px solid var(--border-color);
+  min-width: 0;
+  max-width: 100%;
+  justify-self: end;
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
 
 .nav-item {
-  padding: 8px 16px;
+  padding: 8px 10px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  line-height: 20px;
   font-size: 13px;
   font-weight: 500;
   font-family: inherit;
@@ -393,17 +407,6 @@ body {
   }
 }
 
-@media (max-width: 1100px) {
-  .app-header {
-    flex-wrap: wrap;
-  }
-
-  .header-nav {
-    order: 3;
-    width: 100%;
-    justify-content: center;
-  }
-}
 
 
 .app-main {

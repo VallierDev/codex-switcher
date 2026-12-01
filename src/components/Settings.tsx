@@ -7,10 +7,12 @@ import './Settings.css';
 import { isMacOS } from '../platform';
 import { appLocales, getActiveLocale, SOURCE_LOCALE_CODE } from '../i18n';
 import { AnchorRecoveryPanel } from './AnchorRecoveryPanel';
+import { LanguagePicker } from './LanguagePicker';
 
 interface AppSettings {
     auto_redeem_expiring_credits: boolean;
     protect_session_anchor: boolean;
+    session_anchor_text_reserve_percent?: number;
     auto_reload_ide: boolean;
     primary_ide: string;
     use_pkill_restart: boolean;
@@ -62,6 +64,7 @@ export function Settings({ accounts = [], onSetSessionAnchor }: SettingsProps = 
     const [settings, setSettings] = useState<AppSettings>({
         auto_redeem_expiring_credits: false,
         protect_session_anchor: true,
+        session_anchor_text_reserve_percent: 3,
         auto_reload_ide: false,
         primary_ide: 'Windsurf',
         use_pkill_restart: false,
@@ -297,6 +300,13 @@ export function Settings({ accounts = [], onSetSessionAnchor }: SettingsProps = 
 
             <div className="settings-section">
                 <h3><Palette size={16} /> 界面外观</h3>
+                <div className="setting-item">
+                    <div className="setting-info">
+                        <span className="setting-label">界面语言</span>
+                        <span className="setting-desc">切换后立即生效</span>
+                    </div>
+                    <LanguagePicker showLabel />
+                </div>
                 <div className="setting-item">
                     <div className="setting-info">
                         <span className="setting-label">界面配色</span>
@@ -765,6 +775,22 @@ export function Settings({ accounts = [], onSetSessionAnchor }: SettingsProps = 
                         <label className="toggle"><input type="checkbox" checked={settings.protect_session_anchor ?? true}
                             onChange={event => updateField('protect_session_anchor', event.target.checked)} /><span className="toggle-slider" /></label>
                     </div>
+                    {(settings.protect_session_anchor ?? true) && (
+                        <div className="setting-item sub-item">
+                            <div className="setting-info">
+                                <span className="setting-label">手机锚文本保留线（%）</span>
+                                <span className="setting-desc">手机锚任一窗口剩余额度不高于此值时，常规请求立即切走，窗口重置前不再切回，也不再兜底，避免 Codex.app 因锚号额度用尽而无法发送。生图额度独立，不受影响。设为 0 关闭。</span>
+                            </div>
+                            <input
+                                type="number"
+                                className="number-input"
+                                min={0}
+                                max={50}
+                                value={settings.session_anchor_text_reserve_percent ?? 3}
+                                onChange={e => updateField('session_anchor_text_reserve_percent', Math.min(50, Math.max(0, parseInt(e.target.value) || 0)))}
+                            />
+                        </div>
+                    )}
                     <div className="setting-item">
                         <div className="setting-info">
                             <span className="setting-label">当前绑定账号</span>

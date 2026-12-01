@@ -14,16 +14,16 @@ import { AccountList } from './components/AccountList';
 import { Settings } from './components/Settings';
 import { Proxy } from './components/Proxy';
 import { Stats } from './components/Stats';
+import { ImageHistory } from './components/ImageHistory';
 import { Skills } from './components/Skills';
 import { SessionRoutes } from './components/SessionRoutes';
 import CachePanel from './components/CachePanel';
 import { ConfirmModal } from './components/ConfirmModal';
 import { RelayImportConfirm } from './components/RelayImportConfirm';
-import { LanguagePicker } from './components/LanguagePicker';
 import './App.css';
 import { isMacOS } from './platform';
 
-type PageType = 'dashboard' | 'accounts' | 'proxy' | 'routes' | 'stats' | 'cache' | 'skills' | 'settings';
+type PageType = 'dashboard' | 'accounts' | 'proxy' | 'routes' | 'stats' | 'images' | 'cache' | 'skills' | 'settings';
 
 function App() {
   const {
@@ -321,16 +321,18 @@ function App() {
         {/* 导航菜单 */}
         <nav className="header-nav">
           <button
+            title="仪表盘"
             className={`nav-item ${currentPage === 'dashboard' ? 'active' : ''}`}
             onClick={() => setCurrentPage('dashboard')}
           >
-            仪表盘
+            概览
           </button>
           <button
+            title="账号管理"
             className={`nav-item ${currentPage === 'accounts' ? 'active' : ''}`}
             onClick={() => setCurrentPage('accounts')}
           >
-            账号管理
+            账号
           </button>
           <button
             className={`nav-item ${currentPage === 'proxy' ? 'active' : ''}`}
@@ -350,6 +352,7 @@ function App() {
           >
             统计
           </button>
+          <button title="生图日志" className={`nav-item ${currentPage === 'images' ? 'active' : ''}`} onClick={() => setCurrentPage('images')}>生图</button>
           <button
             className={`nav-item ${currentPage === 'cache' ? 'active' : ''}`}
             onClick={() => setCurrentPage('cache')}
@@ -360,7 +363,7 @@ function App() {
             className={`nav-item ${currentPage === 'skills' ? 'active' : ''}`}
             onClick={() => setCurrentPage('skills')}
           >
-            Skills
+            技能
           </button>
           <button
             className={`nav-item ${currentPage === 'settings' ? 'active' : ''}`}
@@ -370,15 +373,6 @@ function App() {
           </button>
         </nav>
 
-        <div className="header-actions">
-          <LanguagePicker />
-          <button className="btn btn-primary" onClick={() => setShowAddModal(true)}>
-            + 登录账号
-          </button>
-          <button className="btn btn-relay" onClick={() => setShowRelayModal(true)}>
-            + 添加中转
-          </button>
-        </div>
       </header>
 
       {(error || schedulerError) && (
@@ -459,6 +453,8 @@ function App() {
           <SessionRoutes />
         ) : currentPage === 'stats' ? (
           <Stats />
+        ) : currentPage === 'images' ? (
+          <ImageHistory accounts={accounts.map(a => ({ id: a.id, name: a.name, plan: a.cached_quota?.plan_type }))} />
         ) : currentPage === 'cache' ? (
           <CachePanel accounts={accounts.map(a => ({ id: a.id, name: a.name }))} />
         ) : currentPage === 'skills' ? (

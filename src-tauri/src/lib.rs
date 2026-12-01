@@ -2,9 +2,31 @@
 //!
 //! 暴露所有 Tauri 命令供前端调用
 
+// Keep each physical application log line timestamped, including multiline errors.
+fn write_proxy_log(args: std::fmt::Arguments<'_>, stderr: bool) {
+    use std::io::Write;
+    let text = args.to_string();
+    let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let lines = text.split('\n').map(|line| format!("[{stamp}] {line}\n")).collect::<String>();
+    if stderr {
+        let _ = std::io::stderr().lock().write_all(lines.as_bytes());
+    } else {
+        let _ = std::io::stdout().lock().write_all(lines.as_bytes());
+    }
+}
+macro_rules! println {
+    () => {{ $crate::write_proxy_log(format_args!(""), false) }};
+    ($($arg:tt)*) => {{ $crate::write_proxy_log(format_args!($($arg)*), false) }};
+}
+macro_rules! eprintln {
+    () => {{ $crate::write_proxy_log(format_args!(""), true) }};
+    ($($arg:tt)*) => {{ $crate::write_proxy_log(format_args!($($arg)*), true) }};
+}
+
 pub mod account;
 mod anchor_recovery;
 mod auto_reset_credits;
+mod client_anchors;
 mod antigravity;
 mod bulk_import;
 pub mod chat_inbound;
@@ -22,6 +44,7 @@ mod provider_quirks;
 mod priority_sync;
 mod proxy;
 mod quota_snapshot;
+mod image_history;
 mod referrals;
 mod referral_browser;
 mod desktop_ua;
@@ -200,6 +223,36 @@ impl Default for AppState {
 fn get_accounts(state: State<AppState>) -> Result<Vec<Account>, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     Ok(store.list_accounts().into_iter().cloned().collect())
+}
+
+#[tauri::command]
+async fn get_image_quotas(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    Ok(proxy::image_quota_for_ui(&state.store).await)
+}
+
+#[tauri::command]
+async fn get_image_history(state: State<'_, AppState>, days: u32, account_id: Option<String>) -> Result<image_history::Report, String> {
+    proxy::image_history_for_ui(&state.store, days, account_id.as_deref()).await
+}
+
+#[tauri::command]
+async fn set_account_rotation(state: State<'_, AppState>, id: String, pool: String, enabled: bool) -> Result<(),String> {
+    if !matches!(pool.as_str(),"text"|"image") { return Err("Invalid rotation pool".into()); }
+    let config={let s=state.store.lock().map_err(|e|e.to_string())?;
+        if !s.accounts.get(&id).is_some_and(|a|a.is_chatgpt_oauth()) { return Err("Rotation pools require a ChatGPT account".into()); }
+        (s.settings.remote_mode.clone(),s.settings.remote_server_url.clone(),s.settings.remote_server_url_fallback.clone(),s.settings.remote_shared_secret.clone())};
+    if config.0=="client" {
+        let base=remote_client::resolve_base_url(&config.1,&config.2).await?;
+        let prefs=remote_client::set_rotation(&base,&config.3,&id,&pool,enabled).await?;
+        let mut s=state.store.lock().map_err(|e|e.to_string())?;
+        let a=s.accounts.get_mut(&id).ok_or("Account not found")?;prefs.apply(a);s.save()?;
+    } else {
+        let mut s=state.store.lock().map_err(|e|e.to_string())?;
+        let a=s.accounts.get_mut(&id).ok_or("Account not found")?;
+        if pool=="text" { a.text_auto_switch_enabled=enabled; } else { a.image_auto_switch_enabled=enabled; }
+        a.routing_prefs_revision=a.routing_prefs_revision.saturating_add(1);s.save()?;
+    }
+    Ok(())
 }
 
 /// 获取当前激活的账号 ID
@@ -670,6 +723,27 @@ fn set_account_inactive_refresh_enabled(
     Ok(())
 }
 
+/// The Server routes for this client, so it must know the phone anchor too.
+/// Reports at most every 5 minutes (or at once when the anchor changes).
+async fn report_session_anchor_throttled(base: &str, secret: &str, anchor: &str) {
+    static LAST: std::sync::Mutex<Option<(String, i64)>> = std::sync::Mutex::new(None);
+    let now = chrono::Utc::now().timestamp();
+    let due = LAST.lock().map(|last| {
+        !last.as_ref().is_some_and(|(id, at)| id == anchor && now - at < 300)
+    }).unwrap_or(true);
+    if !due {
+        return;
+    }
+    match remote_client::report_session_anchor(base, secret, anchor, true).await {
+        Ok(()) => {
+            if let Ok(mut last) = LAST.lock() {
+                *last = Some((anchor.to_string(), now));
+            }
+        }
+        Err(error) => eprintln!("[ClientAnchors] 上报手机锚失败: {error}"),
+    }
+}
+
 /// 设置 / 取消 手机锚账号（Codex.app 手机远程连接绑定）。
 ///
 /// 副作用：
@@ -679,6 +753,16 @@ fn set_account_inactive_refresh_enabled(
 /// 后台 scheduler 的 anchor refresh tick 会接管之后的 token 保活。
 #[tauri::command]
 fn set_session_anchor(state: State<AppState>, id: String, enabled: bool) -> Result<(), String> {
+    let (anchor_before, remote) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let s = &store.settings;
+        (
+            store.session_anchor_id(),
+            (s.remote_mode == "client" && !s.remote_shared_secret.is_empty()).then(|| {
+                (s.remote_server_url.clone(), s.remote_server_url_fallback.clone(), s.remote_shared_secret.clone())
+            }),
+        )
+    };
     let (disk_auth, anchor_after, action) = {
         let mut store = state.store.lock().map_err(|e| e.to_string())?;
         store.set_session_anchor(&id, enabled)?;
@@ -712,6 +796,22 @@ fn set_session_anchor(state: State<AppState>, id: String, enabled: bool) -> Resu
 
     // 切了 anchor 等于换了磁盘上的 chatgpt_account_id，proxy 远端 token 缓存必须失效
     crate::proxy::invalidate_remote_token_cache();
+
+    // The Server routes for this client: release the old anchor, protect the new one.
+    if let Some((primary, fallback, secret)) = remote {
+        let after = anchor_after.clone();
+        tauri::async_runtime::spawn(async move {
+            let Ok(base) = remote_client::resolve_base_url(&primary, &fallback).await else { return };
+            if let Some(old) = anchor_before.filter(|old| after.as_deref() != Some(old.as_str())) {
+                if let Err(error) = remote_client::report_session_anchor(&base, &secret, &old, false).await {
+                    eprintln!("[ClientAnchors] 通知 Server 取消手机锚失败: {error}");
+                }
+            }
+            if let Some(new) = after {
+                report_session_anchor_throttled(&base, &secret, &new).await;
+            }
+        });
+    }
     Ok(())
 }
 
@@ -1881,6 +1981,9 @@ pub async fn do_one_fast_auth_sync(store: &std::sync::Arc<std::sync::Mutex<Accou
         Ok(b) => b,
         Err(_) => return false,
     };
+    if let Some(anchor) = store.lock().ok().and_then(|s| s.session_anchor_id()) {
+        report_session_anchor_throttled(&base, &secret, &anchor).await;
+    }
 
     // 1) 先看 Server 的 current 是不是跟本机 store.current 一致，不一致 → 优先对齐到 Server
     let priority_active = store.lock().map(|s| priority_subscription_account(&s).is_some()).unwrap_or(false);
@@ -2229,7 +2332,7 @@ fn apply_automatic_window_priming_defaults(store: &mut AccountStore) -> bool {
 /// 只在“缓存抓取早于 reset_at，而当前时间已经跨过 reset_at”时触发。
 /// `last_*_reset_at` 跨重启去重，确保同一个旧窗口最多成功开一次。
 fn window_prime_due(account: &Account, now_ts: i64) -> WindowPrimeDue {
-    if !account.is_chatgpt_oauth() {
+    if !account.is_chatgpt_oauth() || !account.text_auto_switch_enabled {
         return WindowPrimeDue::default();
     }
     let prime = &account.window_priming;
@@ -2596,6 +2699,7 @@ pub fn start_quota_refresh(
                                                         updated += 1;
                                                     }
                                                 }
+                                                if let Some(prefs) = e.rotation.as_ref() { prefs.apply(acc); }
                                                 if let Some(priming) = e.window_priming.clone() {
                                                     acc.window_priming = priming;
                                                 }
@@ -3196,9 +3300,11 @@ pub(crate) fn priority_subscription_account(store: &AccountStore) -> Option<&acc
     let account = store.accounts.get(store.settings.priority_account_id.as_deref()?)?;
     let quota = account.cached_quota.as_ref()?;
     (account.is_chatgpt_oauth()
+        && account.text_auto_switch_enabled
         && !account.is_banned && !account.is_token_invalid && !account.is_logged_out
         && !quota.desktop_gate.as_ref().is_some_and(usage::DesktopUsageGate::workspace_blocked)
-        && quota.has_rate_limit_quota())
+        && quota.has_rate_limit_quota()
+        && !anchor_text_reserve_reached(store, &account.id))
         .then_some(account)
 }
 
@@ -3216,12 +3322,14 @@ fn rank_candidate_accounts(store: &AccountStore, include_current: bool) -> Vec<(
 
     for account in store.accounts.values() {
         if (!include_current && account.id == current_id)
+            || !account.text_auto_switch_enabled
             || account.is_banned
             || account.is_token_invalid
             || account.is_logged_out
             || account.is_antigravity_oauth()
             || account.cached_quota.as_ref().and_then(|quota| quota.desktop_gate.as_ref())
                 .is_some_and(usage::DesktopUsageGate::workspace_blocked)
+            || anchor_text_reserve_reached(store, &account.id)
         {
             continue;
         }
@@ -3301,7 +3409,7 @@ fn rank_candidate_accounts(store: &AccountStore, include_current: bool) -> Vec<(
     // Phone anchors are a separate last-resort tier, even behind credit-only accounts.
     // A score penalty alone could lose to the full-Plus bonus or future scoring changes.
     let anchor_tier = |id: &str| store.settings.protect_session_anchor
-        && store.accounts.get(id).is_some_and(|a| a.is_session_anchor);
+        && store.accounts.get(id).is_some_and(is_routing_anchor);
     let priority = priority_subscription_account(store).map(|account| account.id.as_str());
     scored.sort_by(|a, b| (priority != Some(a.0.as_str())).cmp(&(priority != Some(b.0.as_str())))
         .then_with(|| anchor_tier(&a.0).cmp(&anchor_tier(&b.0)))
@@ -3310,13 +3418,40 @@ fn rank_candidate_accounts(store: &AccountStore, include_current: bool) -> Vec<(
     scored
 }
 
+/// Routing treats both this Mac's phone anchor and anchors reported by client
+/// Macs (Server mode) as anchors. Disk-auth semantics still use `is_session_anchor`.
+pub(crate) fn is_routing_anchor(account: &account::Account) -> bool {
+    account.is_session_anchor || client_anchors::contains(&account.id, chrono::Utc::now().timestamp())
+}
+
+/// The phone anchor keeps a text reserve: Codex.app disables its composer once the
+/// anchor's own window is exhausted, even though Switcher routes traffic elsewhere.
+/// Image and Spark quotas are separate pools and deliberately ignore this reserve.
+pub(crate) fn anchor_text_reserve_reached(store: &AccountStore, id: &str) -> bool {
+    let reserve = f64::from(store.settings.session_anchor_text_reserve_percent);
+    if !store.settings.protect_session_anchor || reserve <= 0.0 {
+        return false;
+    }
+    let Some(account) = store.accounts.get(id).filter(|a| is_routing_anchor(a)) else {
+        return false;
+    };
+    let Some(q) = account.cached_quota.as_ref() else {
+        return false;
+    };
+    let now = chrono::Utc::now().timestamp();
+    let pending = |left: f64, reset_at: Option<i64>| {
+        left <= reserve && !reset_at.is_some_and(|reset| now >= reset)
+    };
+    pending(q.five_hour_left, q.five_hour_reset_at) || pending(q.weekly_left, q.weekly_reset_at)
+}
+
 /// Affinity and credit preference must admit the anchor when no other eligible account remains.
 pub(crate) fn should_defer_session_anchor(store: &AccountStore, id: &str) -> bool {
     !priority_subscription_account(store).is_some_and(|account| account.id == id)
         && store.settings.protect_session_anchor
-        && store.accounts.get(id).is_some_and(|a| a.is_session_anchor)
+        && store.accounts.get(id).is_some_and(is_routing_anchor)
         && rank_candidate_accounts(store, true).iter()
-            .any(|(candidate, _, _)| store.accounts.get(candidate).is_some_and(|a| !a.is_session_anchor))
+            .any(|(candidate, _, _)| store.accounts.get(candidate).is_some_and(|a| !is_routing_anchor(a)))
 }
 
 /// 积分仅兜底：当前账号只剩积分时，优先选择已确认仍有套餐额度的健康账号。
@@ -3336,6 +3471,7 @@ pub(crate) fn subscription_candidate_before_credits(
     let eligible = |id: &str| {
         store.accounts.get(id).is_some_and(|a| {
             id != account_id
+                && a.text_auto_switch_enabled
                 && !should_defer_session_anchor(store, id)
                 && a.is_openai_account()
                 && !a.is_banned && !a.is_token_invalid && !a.is_logged_out
@@ -6537,6 +6673,9 @@ pub fn run() {
         .invoke_handler({
             let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
             get_accounts,
+            get_image_quotas,
+            get_image_history,
+            set_account_rotation,
             i18n::set_app_locale,
             i18n::get_system_locale,
             get_current_account_id,
@@ -6723,6 +6862,9 @@ mod tests {
             relay_protocol: None,
             relay_category: None,
             is_session_anchor: false,
+            text_auto_switch_enabled: true,
+            image_auto_switch_enabled: true,
+            routing_prefs_revision: 0,
         }
     }
 
@@ -7047,6 +7189,66 @@ mod tests {
     }
 
     #[test]
+    fn phone_anchor_keeps_text_reserve_but_not_after_reset() {
+        let now = chrono::Utc::now().timestamp();
+        let account = |id: &str, anchor: bool, left: f64| serde_json::json!({
+            "id":id, "name":id, "auth_json":{"tokens":{"access_token":"eyJ.test"}},
+            "created_at":chrono::Utc::now(), "kind":"chatgpt_oauth", "is_session_anchor":anchor,
+            "cached_quota":{
+                "five_hour_left":left, "five_hour_reset":"later", "five_hour_reset_at":now+9999,
+                "weekly_left":100.0, "weekly_reset":"later", "weekly_reset_at":now+99999,
+                "plan_type":"pro", "updated_at":chrono::Utc::now()
+            }
+        });
+        let mut store: AccountStore = serde_json::from_value(serde_json::json!({
+            "accounts":{"anchor":account("anchor",true,3.0),"other":account("other",false,2.0)},
+            "current":"other", "version":1
+        })).unwrap();
+        assert_eq!(store.settings.session_anchor_text_reserve_percent, 3);
+        assert!(anchor_text_reserve_reached(&store, "anchor"));
+        assert!(!anchor_text_reserve_reached(&store, "other"), "reserve applies to the anchor only");
+        let ranked: Vec<_> = rank_candidate_accounts(&store, true).into_iter().map(|c| c.0).collect();
+        assert_eq!(ranked, ["other"], "a reserved anchor is not even a last resort");
+        store.accounts.get_mut("anchor").unwrap().cached_quota.as_mut().unwrap().five_hour_left = 4.0;
+        assert!(!anchor_text_reserve_reached(&store, "anchor"));
+        store.accounts.get_mut("anchor").unwrap().cached_quota.as_mut().unwrap().five_hour_left = 0.0;
+        store.accounts.get_mut("anchor").unwrap().cached_quota.as_mut().unwrap().five_hour_reset_at = Some(now - 1);
+        assert!(!anchor_text_reserve_reached(&store, "anchor"), "a passed reset is no longer reserved");
+        store.accounts.get_mut("anchor").unwrap().cached_quota.as_mut().unwrap().five_hour_reset_at = Some(now + 9999);
+        store.settings.session_anchor_text_reserve_percent = 0;
+        assert!(!anchor_text_reserve_reached(&store, "anchor"));
+        store.settings.session_anchor_text_reserve_percent = 3;
+        store.settings.protect_session_anchor = false;
+        assert!(!anchor_text_reserve_reached(&store, "anchor"));
+    }
+
+    #[test]
+    fn server_protects_anchor_reported_by_a_client() {
+        let now = chrono::Utc::now().timestamp();
+        let account = |id: &str, left: f64| serde_json::json!({
+            "id":id, "name":id, "auth_json":{"tokens":{"access_token":"eyJ.test"}},
+            "created_at":chrono::Utc::now(), "kind":"chatgpt_oauth",
+            "cached_quota":{
+                "five_hour_left":left, "five_hour_reset":"later", "five_hour_reset_at":now+9999,
+                "weekly_left":100.0, "weekly_reset":"later", "weekly_reset_at":now+99999,
+                "plan_type":"pro", "updated_at":chrono::Utc::now()
+            }
+        });
+        let store: AccountStore = serde_json::from_value(serde_json::json!({
+            "accounts":{"client-phone":account("client-phone",2.0),"pool":account("pool",50.0)},
+            "current":"pool", "version":1
+        })).unwrap();
+        assert!(!anchor_text_reserve_reached(&store, "client-phone"));
+        client_anchors::report("client-phone", now);
+        assert!(anchor_text_reserve_reached(&store, "client-phone"));
+        let ranked: Vec<_> = rank_candidate_accounts(&store, true).into_iter().map(|c| c.0).collect();
+        assert_eq!(ranked, ["pool"]);
+        assert!(!store.accounts["client-phone"].is_session_anchor, "disk-anchor flag is untouched");
+        client_anchors::clear("client-phone");
+        assert!(!anchor_text_reserve_reached(&store, "client-phone"));
+    }
+
+    #[test]
     fn client_current_follows_server_only_without_phone_anchor() {
         assert!(should_follow_server_current("client", false, false));
         assert!(!should_follow_server_current("client", false, true));
@@ -7070,6 +7272,29 @@ mod tests {
         }
         store.current = Some("empty".into());
         store
+    }
+
+    #[test]
+    fn image_only_accounts_never_enter_text_rotation_or_priming() {
+        let mut store=anchor_priority_fixture();
+        let worker=store.accounts.get_mut("worker").unwrap();
+        worker.text_auto_switch_enabled=false;
+        worker.image_auto_switch_enabled=true;
+        worker.window_priming.five_hour_enabled=true;
+        worker.window_priming.bootstrap_request_id=Some("test".into());
+        assert!(!window_prime_due(worker,Utc::now().timestamp()).any());
+        assert!(!score_candidate_accounts(&store).iter().any(|(id,_,_)|id=="worker"));
+        store.settings.priority_account_id=Some("worker".into());
+        assert!(priority_subscription_account(&store).is_none());
+        assert!(store.accounts["worker"].image_auto_switch_enabled);
+        let mut older=serde_json::to_value(&store.accounts["worker"]).unwrap();
+        for key in ["text_auto_switch_enabled","image_auto_switch_enabled","routing_prefs_revision"] { older.as_object_mut().unwrap().remove(key); }
+        let imported:Account=serde_json::from_value(older).unwrap();
+        assert!(imported.text_auto_switch_enabled && imported.image_auto_switch_enabled);
+        let mut account=imported;
+        let newer=remote_client::RotationPrefs {text:false,image:true,revision:2};newer.apply(&mut account);
+        remote_client::RotationPrefs {text:true,image:false,revision:1}.apply(&mut account);
+        assert!(!account.text_auto_switch_enabled && account.image_auto_switch_enabled);
     }
 
     #[test]

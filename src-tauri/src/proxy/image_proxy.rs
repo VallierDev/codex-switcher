@@ -1,0 +1,1054 @@
+//! Request-scoped OAuth image routing. No global switches or text-quota writes.
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ImageLimit {
+    resets_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit_window_minutes: Option<i64>,
+}
+
+/// Upstream image allowance as last reported by `x-codex-*` response headers.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+struct ImageUsage {
+    used_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reset_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_minutes: Option<i64>,
+    observed_at: i64,
+}
+
+/// One header observation; `images` counts Switcher-confirmed outputs in this
+/// window up to and including the observed response.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct UsageSample {
+    at: i64,
+    reset_at: i64,
+    used_percent: f64,
+    images: usize,
+    #[serde(default)]
+    plan: String,
+}
+
+/// The header percent is integral and may lag, so only rises of at least this
+/// much are used to infer images per percent.
+const MIN_ESTIMATE_PERCENT_DELTA: f64 = 2.0;
+/// Rolling windows report a drifting reset; nearby resets belong to one window.
+const SAME_WINDOW_RESET_SLACK_SECS: i64 = 15 * 60;
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct ImageLimits {
+    #[serde(default)]
+    accounts: BTreeMap<String, ImageLimit>,
+    #[serde(default)]
+    successes: BTreeMap<String, Vec<(i64, usize)>>,
+    #[serde(default)]
+    usage: BTreeMap<String, ImageUsage>,
+    #[serde(default)]
+    samples: BTreeMap<String, Vec<UsageSample>>,
+}
+
+fn header_f64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<f64> {
+    headers.get(name)?.to_str().ok()?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn header_i64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<i64> {
+    headers.get(name)?.to_str().ok()?.trim().parse::<i64>().ok()
+}
+
+/// Only headers describing the image allowance; text-limit headers are ignored.
+fn image_usage_from_headers(headers: &reqwest::header::HeaderMap, now: i64) -> Option<ImageUsage> {
+    let limit = headers.get("x-codex-active-limit")?.to_str().ok()?;
+    if !limit.to_ascii_lowercase().contains("imagegen") {
+        return None;
+    }
+    let used = header_f64(headers, "x-codex-primary-used-percent")?.clamp(0.0, 100.0);
+    let reset_at = header_i64(headers, "x-codex-primary-reset-at").or_else(|| {
+        header_i64(headers, "x-codex-primary-reset-after-seconds").map(|secs| now + secs)
+    });
+    Some(ImageUsage {
+        used_percent: used,
+        reset_at,
+        window_minutes: header_i64(headers, "x-codex-primary-window-minutes").filter(|m| *m > 0),
+        observed_at: now,
+    })
+}
+
+impl ImageLimits {
+    fn path() -> PathBuf {
+        AccountStore::config_path().with_file_name("image-limits.json")
+    }
+
+    pub(super) fn load() -> Self {
+        Self::load_from(&Self::path())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                eprintln!("[ImageQuota] 无法读取独立生图限额: {error}");
+                Self::default()
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) => {
+                eprintln!("[ImageQuota] 无法读取独立生图限额: {error}");
+                Self::default()
+            }
+        }
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let temporary = path.with_extension("json.tmp");
+        std::fs::write(&temporary, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(temporary, path).map_err(|e| e.to_string())
+    }
+
+    fn blocked_until(&self, id: &str, now: i64) -> Option<i64> {
+        self.accounts
+            .get(id)
+            .map(|q| q.resets_at)
+            .filter(|t| *t > now)
+    }
+
+    fn record(&mut self, id: &str, body: &[u8], headers: &reqwest::header::HeaderMap, now: i64) {
+        let info = parse_429_info(body, Some(headers));
+        let window = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| find_json_key(&v, "limit_window_minutes").and_then(json_i64));
+        let resets_at = info.reset_at.unwrap_or(now + MIN_429_COOLDOWN_SECS);
+        // Concurrent stale 429 responses must not shorten an already-known limit.
+        let previous = self.accounts.get(id);
+        let limit = ImageLimit {
+            resets_at: previous.map_or(resets_at, |q| q.resets_at.max(resets_at)),
+            limit_window_minutes: window.or_else(|| previous.and_then(|q| q.limit_window_minutes)),
+        };
+        self.accounts.insert(id.to_string(), limit);
+    }
+
+    fn observe_usage(&mut self, id: &str, usage: ImageUsage, images: usize, plan: &str) {
+        let now = usage.observed_at;
+        if let Some(reset_at) = usage.reset_at {
+            let samples = self.samples.entry(id.to_string()).or_default();
+            samples.retain(|s| s.at > now - 2 * 86400);
+            let carried = samples
+                .last()
+                .filter(|s| (s.reset_at - reset_at).abs() <= SAME_WINDOW_RESET_SLACK_SECS)
+                .map_or(0, |s| s.images);
+            samples.push(UsageSample {
+                at: now,
+                reset_at,
+                used_percent: usage.used_percent,
+                images: carried + images,
+                plan: plan.to_string(),
+            });
+        }
+        self.usage.insert(id.to_string(), usage);
+    }
+
+    /// Images per 1% for a plan, from windows whose percent clearly rose.
+    fn images_per_percent(&self, plan: &str) -> Option<f64> {
+        let (mut images, mut percent) = (0usize, 0.0f64);
+        for samples in self.samples.values() {
+            let mut start = 0;
+            for i in 1..=samples.len() {
+                let boundary = i == samples.len()
+                    || (samples[i].reset_at - samples[i - 1].reset_at).abs()
+                        > SAME_WINDOW_RESET_SLACK_SECS;
+                if !boundary {
+                    continue;
+                }
+                let window = &samples[start..i];
+                start = i;
+                let (Some(first), Some(last)) = (window.first(), window.last()) else { continue };
+                if first.plan != plan {
+                    continue;
+                }
+                let delta = last.used_percent - first.used_percent;
+                if delta >= MIN_ESTIMATE_PERCENT_DELTA && last.images > first.images {
+                    images += last.images - first.images;
+                    percent += delta;
+                }
+            }
+        }
+        (percent > 0.0).then(|| images as f64 / percent)
+    }
+
+    pub(super) fn snapshot(&self, now: i64) -> serde_json::Value {
+        let mut accounts: BTreeMap<String, serde_json::Value> = self
+            .accounts
+            .iter()
+            .map(|(id, q)| (id.clone(), serde_json::to_value(q).unwrap()))
+            .collect();
+        for (id, events) in &self.successes {
+            let recent: Vec<_> = events.iter().filter(|(at, _)| *at > now - 86400).collect();
+            let entry = accounts
+                .entry(id.clone())
+                .or_insert_with(|| serde_json::json!({}));
+            entry["generated_24h"] =
+                serde_json::json!(recent.iter().map(|(_, n)| *n).sum::<usize>());
+            entry["last_success_at"] = serde_json::json!(events.last().map(|(at, _)| at));
+        }
+        for (id, usage) in &self.usage {
+            let entry = accounts
+                .entry(id.clone())
+                .or_insert_with(|| serde_json::json!({}));
+            // A passed reset means the window refilled; the stale percent is not shown.
+            let fresh = !usage.reset_at.is_some_and(|reset| now >= reset);
+            let used = if fresh { usage.used_percent } else { 0.0 };
+            entry["used_percent"] = serde_json::json!(used);
+            entry["usage_observed_at"] = serde_json::json!(usage.observed_at);
+            entry["usage_fresh"] = serde_json::json!(fresh);
+            if let Some(reset) = usage.reset_at.filter(|_| fresh) {
+                entry["usage_resets_at"] = serde_json::json!(reset);
+            }
+            let plan = self
+                .samples
+                .get(id)
+                .and_then(|s| s.last())
+                .map(|s| s.plan.clone())
+                .unwrap_or_default();
+            if let Some(rate) = self.images_per_percent(&plan) {
+                entry["estimated_window_images"] = serde_json::json!((rate * 100.0).round() as i64);
+                entry["estimated_remaining_images"] =
+                    serde_json::json!((rate * (100.0 - used)).max(0.0).floor() as i64);
+            }
+        }
+        serde_json::json!({
+            "scope": "codex_images",
+            "accounts": accounts,
+        })
+    }
+
+    fn record_success(&mut self, id: &str, count: usize, now: i64) {
+        if count == 0 {
+            return;
+        }
+        // An accepted job can finish after a concurrent 429; keep future limits.
+        if self.blocked_until(id, now).is_none() {
+            self.accounts.remove(id);
+        }
+        let events = self.successes.entry(id.to_string()).or_default();
+        events.retain(|(at, _)| *at > now - 86400);
+        events.push((now, count));
+    }
+}
+
+fn output_image_count(body: &[u8]) -> usize {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("data").and_then(|v| v.as_array()).cloned())
+        .map(|data| {
+            data.iter()
+                .filter(|image| {
+                    ["b64_json", "url"].iter().any(|key| {
+                        image
+                            .get(key)
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty())
+                    })
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+async fn successful_response(
+    state: &ProxyState,
+    id: &str,
+    response: reqwest::Response,
+    mut attempt: crate::image_history::Attempt,
+) -> Response<ProxyBody> {
+    let json = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/json"));
+    if !json {
+        attempt.finish("unknown", Some(response.status().as_u16()), 0, None, None);
+        return build_stream_response(response, Some(state.tracker.clone()), None, None);
+    }
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = match response.bytes().await {
+        Ok(body) => body,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "生图连接中断，结果未知；未自动重发",
+            )
+        }
+    };
+    let count = output_image_count(&body);
+    attempt.finish(
+        if count > 0 { "success" } else { "unknown" },
+        Some(status.as_u16()),
+        count as u64,
+        None,
+        None,
+    );
+    let now = Utc::now().timestamp();
+    let usage = image_usage_from_headers(&headers, now);
+    let plan = account_plan(state, id);
+    if let Ok(mut limits) = state.image_limits.lock() {
+        limits.record_success(id, count, now);
+        if let Some(usage) = usage {
+            limits.observe_usage(id, usage, count, &plan);
+        }
+        if count > 0 {
+            if let Err(error) = limits.save_to(&ImageLimits::path()) {
+                eprintln!("[ImageQuota] 保存失败: {error}");
+            }
+            println!("[ImageQuota] account={} generated={} confirmed images; text quota/current unchanged", id, count);
+        }
+    }
+    let mut builder = Response::builder().status(status);
+    for (key, value) in &headers {
+        if !matches!(
+            key.as_str(),
+            "transfer-encoding" | "content-length" | "connection"
+        ) {
+            builder = builder.header(key, value);
+        }
+    }
+    builder.body(full_body(body)).unwrap()
+}
+
+fn account_plan(state: &ProxyState, id: &str) -> String {
+    state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| s.accounts.get(id).and_then(|a| a.cached_quota.as_ref()).map(|q| q.plan_type.to_lowercase()))
+        .unwrap_or_default()
+}
+
+fn history_template(
+    state: &ProxyState,
+    request_id: &str,
+    id: &str,
+    path: &str,
+    headers: &hyper::HeaderMap,
+    body: &Bytes,
+) -> crate::image_history::ImageEvent {
+    let (name, plan) = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| {
+            s.accounts.get(id).map(|a| {
+                (
+                    a.name.clone(),
+                    a.cached_quota
+                        .as_ref()
+                        .map(|q| q.plan_type.clone())
+                        .unwrap_or_default(),
+                )
+            })
+        })
+        .unwrap_or_else(|| (id.to_string(), String::new()));
+    let json = serde_json::from_slice::<serde_json::Value>(body).ok();
+    // Only explicitly allowlisted metadata. Never log prompts, refs, auth or raw errors.
+    let field = |key: &str| {
+        json.as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(|v| v.as_str())
+            .map(|s| s.chars().take(100).collect::<String>())
+    };
+    let task = headers
+        .get("x-task-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() <= 30 && v.chars().all(|c| c.is_ascii_digit() || c == '-'))
+        .map(str::to_string);
+    crate::image_history::ImageEvent {
+        event_id: uuid::Uuid::new_v4().to_string(),
+        timestamp: Utc::now().timestamp(),
+        request_id: request_id.into(),
+        attempt_id: String::new(),
+        account_id: id.into(),
+        account_name: name,
+        plan,
+        model: field("model").unwrap_or_default(),
+        operation: if path.contains("/edits") {
+            "edits"
+        } else {
+            "generations"
+        }
+        .into(),
+        outcome: String::new(),
+        images: 0,
+        status: None,
+        duration_ms: None,
+        resets_at: None,
+        limit_window_minutes: None,
+        task_id: task,
+        quality: field("quality"),
+        size: field("size"),
+        source: "proxy".into(),
+    }
+}
+
+async fn observed_forward(
+    state: &ProxyState,
+    method: &Method,
+    url: &str,
+    headers: &reqwest::header::HeaderMap,
+    body: &Bytes,
+    token: &str,
+    template: crate::image_history::ImageEvent,
+) -> Result<(reqwest::Response, crate::image_history::Attempt), String> {
+    let mut attempt = crate::image_history::Attempt::start(template);
+    match forward_with_token(state, method, url, headers, body, token).await {
+        Ok(response) => Ok((response, attempt)),
+        Err(error) => {
+            attempt.finish("unknown", None, 0, None, None);
+            Err(error)
+        }
+    }
+}
+
+/// Only whole /images path segments; never route images embedded in Responses.
+pub(super) fn is_image_path(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path);
+    let p = p.strip_prefix("/v1").unwrap_or(p);
+    let p = p
+        .strip_prefix("/backend-api/codex")
+        .or_else(|| p.strip_prefix("/codex"))
+        .unwrap_or(p);
+    p == "/images" || p.starts_with("/images/")
+}
+
+fn upstream_path(path: &str) -> &str {
+    let p = path.strip_prefix("/v1").unwrap_or(path);
+    p.strip_prefix("/backend-api/codex")
+        .or_else(|| p.strip_prefix("/codex"))
+        .unwrap_or(p)
+}
+
+pub(super) fn uses_chatgpt_pool(
+    state: &ProxyState,
+    body: &[u8],
+    headers: &hyper::HeaderMap,
+) -> bool {
+    let hard = resolve_hard_route(state, body, headers).map(|(_, id)| id);
+    state.store.lock().ok().is_some_and(|store| {
+        hard.as_ref()
+            .or(store.current.as_ref())
+            .and_then(|id| store.accounts.get(id))
+            .is_some_and(|a| a.is_chatgpt_oauth())
+    })
+}
+
+/// Auth/workspace flags remain authoritative, but text-window percentages are
+/// deliberately not used: a generic image 429 may have zeroed that cache before upgrade.
+fn candidates(store: &AccountStore, hard: Option<&str>) -> Vec<String> {
+    let mut accounts: Vec<_> = store
+        .accounts
+        .values()
+        .filter(|a| {
+            if !a.is_chatgpt_oauth() {
+                return false;
+            }
+            if let Some(id) = hard {
+                return a.id == id;
+            }
+            a.image_auto_switch_enabled
+                && !a.is_banned
+                && !a.is_logged_out
+                && !a.is_token_invalid
+                && !a
+                    .cached_quota
+                    .as_ref()
+                    .and_then(|q| q.desktop_gate.as_ref())
+                    .is_some_and(crate::usage::DesktopUsageGate::workspace_blocked)
+                && (store.current.as_deref() == Some(a.id.as_str())
+                    || store.settings.allow_auto_switch_to_free
+                    || !a
+                        .cached_quota
+                        .as_ref()
+                        .is_some_and(|q| matches!(q.plan_type.as_str(), "free" | "unknown")))
+        })
+        .collect();
+    // Protect the phone anchor, independently of text quota scoring.
+    accounts.sort_by_key(|a| {
+        (
+            store.settings.protect_session_anchor && crate::is_routing_anchor(a),
+            store.current.as_deref() != Some(a.id.as_str()),
+            a.id.clone(),
+        )
+    });
+    accounts.into_iter().map(|a| a.id.clone()).collect()
+}
+
+fn select(
+    limits: &ImageLimits,
+    ids: &[String],
+    tried: &HashSet<String>,
+    now: i64,
+) -> Option<String> {
+    ids.iter()
+        .find(|id| !tried.contains(*id) && limits.blocked_until(id, now).is_none())
+        .cloned()
+}
+
+fn exhausted(limits: &ImageLimits, ids: &[String], now: i64) -> Response<ProxyBody> {
+    let next = ids
+        .iter()
+        .filter_map(|id| limits.accounts.get(id))
+        .filter(|q| q.resets_at > now)
+        .min_by_key(|q| q.resets_at);
+    let reset = next.map(|q| q.resets_at);
+    let body = serde_json::json!({"error": {
+        "type": "usage_limit_reached", "code": "image_usage_limit_reached",
+        "message": "[Codex Switcher] 生图账号当前均受限；文本额度与会话不受此生图冷却影响。",
+        "scope": "codex_images", "resets_at": reset,
+        "resets_in_seconds": reset.map(|t| t - now),
+        "limit_window_minutes": next.and_then(|q| q.limit_window_minutes),
+    }});
+    let mut response = Response::builder()
+        .status(429)
+        .header("content-type", "application/json");
+    if let Some(reset) = reset {
+        response = response.header("retry-after", (reset - now).to_string());
+    }
+    response
+        .body(full_body(Bytes::from(body.to_string())))
+        .unwrap()
+}
+
+/// Fetch/refresh this account only. Never adopt remote current or write disk auth.
+pub(super) async fn token(state: &ProxyState, id: &str, refresh: bool) -> Result<String, String> {
+    let (mode, primary, fallback, secret, local, rt) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let a = store.accounts.get(id).ok_or("生图账号不存在")?;
+        (
+            store.settings.remote_mode.clone(),
+            store.settings.remote_server_url.clone(),
+            store.settings.remote_server_url_fallback.clone(),
+            store.settings.remote_shared_secret.clone(),
+            AccountStore::extract_access_token(&a.auth_json),
+            a.refresh_token
+                .clone()
+                .or_else(|| AccountStore::extract_refresh_token(&a.auth_json)),
+        )
+    };
+    if matches!(mode.as_str(), "client" | "solo") && !secret.is_empty() {
+        if !refresh {
+            if let Some((token, true)) = remote_token_cache_get(id) {
+                return Ok(token);
+            }
+        }
+        match crate::remote_client::resolve_base_url(&primary, &fallback).await {
+            Ok(base) => {
+                let result = if refresh {
+                    crate::remote_client::refresh_token_now(&base, &secret, id).await
+                } else {
+                    crate::remote_client::fetch_token(&base, &secret, id).await
+                };
+                if let Ok(remote) = result {
+                    let token = AccountStore::extract_access_token(&remote.auth_json)
+                        .ok_or("Server 生图账号缺 Token")?;
+                    if let Ok(mut store) = state.store.lock() {
+                        store.sync_account_from_auth_json(id, remote.auth_json);
+                        let _ = store.save();
+                    }
+                    remote_token_cache_put(id, &token, true);
+                    return Ok(token);
+                }
+            }
+            Err(_) => {}
+        }
+        // RT rotation remains exclusively on Server. Network errors never mark auth invalid.
+        if refresh {
+            return Err("Server 生图 Token 刷新暂不可用".into());
+        }
+    } else if refresh {
+        let rt = rt.ok_or("生图账号缺 refresh_token")?;
+        let fresh = crate::oauth::refresh_access_token_locked(id, &rt).await?;
+        let token = fresh.access_token.clone();
+        let mut store = state.store.lock().map_err(|e| e.to_string())?;
+        if let Some(a) = store.accounts.get_mut(id) {
+            AccountStore::apply_refreshed_tokens(
+                a,
+                fresh.access_token,
+                fresh.refresh_token,
+                fresh.id_token,
+                fresh.expires_in,
+            );
+            let _ = store.save();
+        }
+        return Ok(token);
+    }
+    local.ok_or_else(|| "生图账号缺 access_token".into())
+}
+
+pub(super) async fn handle(
+    state: &ProxyState,
+    method: &Method,
+    path: &str,
+    headers: &hyper::HeaderMap,
+    body: &Bytes,
+) -> Response<ProxyBody> {
+    let (remote_mode, direct) = match state.store.lock() {
+        Ok(s) => (
+            s.settings.remote_mode.clone(),
+            s.settings.client_direct_upstream,
+        ),
+        Err(_) => return error_response(StatusCode::SERVICE_UNAVAILABLE, "账号锁不可用"),
+    };
+    if remote_mode == "client" && !direct {
+        // The Server owns image selection. Never use text's /switch silent retry.
+        return match forward_to_server_parts(state, method, path, headers, body).await {
+            Ok(response) => build_stream_response(response, None, None, None),
+            Err(_) => error_response(
+                StatusCode::BAD_GATEWAY,
+                "生图 Server 暂不可达；未重复发送请求",
+            ),
+        };
+    }
+    let hard = resolve_hard_route(state, body, headers).map(|(_, id)| id);
+    let ids = match state.store.lock() {
+        Ok(store) => candidates(&store, hard.as_deref()),
+        Err(_) => return error_response(StatusCode::SERVICE_UNAVAILABLE, "账号锁不可用"),
+    };
+    if ids.is_empty() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "没有可用的 ChatGPT 生图账号",
+        );
+    }
+    let (url, host) = get_upstream(true, None, upstream_path(path));
+    let upstream_headers = headers_without_turn_state(&build_upstream_headers(headers, &host));
+    let mut tried = HashSet::new();
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let mut last_auth_error = None;
+    loop {
+        let id = match state.image_limits.lock() {
+            Ok(limits) => match select(&limits, &ids, &tried, Utc::now().timestamp()) {
+                Some(id) => id,
+                None => {
+                    if last_auth_error.is_some() { return last_auth_error.unwrap(); }
+                    let mut event = history_template(
+                        state,
+                        &request_id,
+                        if ids.len() == 1 { &ids[0] } else { "" },
+                        path,
+                        headers,
+                        body,
+                    );
+                    if event.account_id.is_empty() {
+                        event.account_name = "Account pool".into();
+                    }
+                    event.outcome = "local_block".into();
+                    event.status = Some(429);
+                    event.resets_at = ids
+                        .iter()
+                        .filter_map(|id| limits.blocked_until(id, Utc::now().timestamp()))
+                        .min();
+                    crate::image_history::append(&event);
+                    return last_auth_error
+                        .unwrap_or_else(|| exhausted(&limits, &ids, Utc::now().timestamp()));
+                }
+            },
+            Err(_) => return error_response(StatusCode::SERVICE_UNAVAILABLE, "生图限额锁不可用"),
+        };
+        tried.insert(id.clone());
+        let access_token = match token(state, &id, false).await {
+            Ok(token) => token,
+            Err(_) => {
+                last_auth_error = Some(error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "生图 Token 暂不可用",
+                ));
+                continue;
+            }
+        };
+        let template = history_template(state, &request_id, &id, path, headers, body);
+        let (mut response, mut attempt) = match observed_forward(
+            state,
+            method,
+            &url,
+            &upstream_headers,
+            body,
+            &access_token,
+            template.clone(),
+        )
+        .await
+        {
+            Ok(response) => response,
+            // Unknown outcome: no automatic replay of a potentially accepted image job.
+            Err(_) => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "生图连接中断，结果未知；未自动重发",
+                )
+            }
+        };
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && hard.is_none() {
+            attempt.finish("http_error", Some(401), 0, None, None);
+            if let Ok(fresh) = token(state, &id, true).await {
+                let next = match observed_forward(
+                    state,
+                    method,
+                    &url,
+                    &upstream_headers,
+                    body,
+                    &fresh,
+                    template,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        return error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "生图连接中断，结果未知；未自动重发",
+                        )
+                    }
+                };
+                response = next.0;
+                attempt = next.1;
+            }
+        }
+        if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED && hard.is_none() {
+                attempt.finish("http_error", Some(401), 0, None, None);
+                last_auth_error = Some(build_stream_response(response, None, None, None));
+                continue;
+            }
+            if response.status().is_success() {
+                return successful_response(state, &id, response, attempt).await;
+            }
+            attempt.finish(
+                "http_error",
+                Some(response.status().as_u16()),
+                0,
+                None,
+                None,
+            );
+            return build_stream_response(response, Some(state.tracker.clone()), None, None);
+        }
+        let response_headers = response.headers().clone();
+        let raw = match response.bytes().await {
+            Ok(raw) => raw,
+            Err(_) => {
+                return error_response(StatusCode::BAD_GATEWAY, "无法读取生图 429；未自动重发")
+            }
+        };
+        let lower = String::from_utf8_lossy(&raw).to_lowercase();
+        // Capacity is global, not an exhausted image allowance. Do not sweep the pool.
+        let capacity = matches_global_capacity(&lower) || lower.contains("slow_down");
+        let info = parse_429_info(&raw, Some(&response_headers));
+        let window = serde_json::from_slice::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| find_json_key(&v, "limit_window_minutes").and_then(json_i64));
+        attempt.finish(
+            if capacity { "capacity" } else { "rate_limited" },
+            Some(429),
+            0,
+            info.reset_at,
+            window,
+        );
+        if capacity {
+            let mut builder = Response::builder()
+                .status(429)
+                .header("content-type", "application/json");
+            if let Some(retry) = response_headers.get("retry-after") {
+                builder = builder.header("retry-after", retry);
+            }
+            return builder.body(full_body(raw)).unwrap();
+        }
+        let plan = account_plan(state, &id);
+        if let Ok(mut limits) = state.image_limits.lock() {
+            let now = Utc::now().timestamp();
+            limits.record(&id, &raw, &response_headers, now);
+            let usage = image_usage_from_headers(&response_headers, now).or_else(|| {
+                lower.contains("usage_limit_reached").then(|| ImageUsage {
+                    used_percent: 100.0,
+                    reset_at: limits.accounts.get(&id).map(|q| q.resets_at),
+                    window_minutes: window,
+                    observed_at: now,
+                })
+            });
+            if let Some(mut usage) = usage {
+                if lower.contains("usage_limit_reached") {
+                    usage.used_percent = 100.0;
+                }
+                limits.observe_usage(&id, usage, 0, &plan);
+            }
+            if let Err(error) = limits.save_to(&ImageLimits::path()) {
+                eprintln!("[ImageQuota] 保存失败: {error}");
+            }
+            println!(
+                "[ImageQuota] account={} path={} resets_at={:?}; text quota/current unchanged",
+                id,
+                path,
+                limits.accounts.get(&id).map(|q| q.resets_at)
+            );
+        }
+        // Strict routes never rotate, but their known image limit still survives restart.
+        // An unclassified short 429 is not grounds to sweep every account either.
+        if hard.is_some() || !lower.contains("usage_limit_reached") {
+            let mut builder = Response::builder()
+                .status(429)
+                .header("content-type", "application/json");
+            if let Some(retry) = response_headers.get("retry-after") {
+                builder = builder.header("retry-after", retry);
+            }
+            return builder.body(full_body(raw)).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_paths_are_segment_scoped_and_keep_queries() {
+        for path in [
+            "/v1/images/edits",
+            "/images/generations",
+            "/codex/images/edits",
+            "/backend-api/codex/images/edits?x=1",
+        ] {
+            assert!(is_image_path(path));
+        }
+        for path in ["/v1/responses", "/v1/images-other", "/v1/chat/completions"] {
+            assert!(!is_image_path(path));
+        }
+        assert_eq!(upstream_path("/v1/images/edits?x=1"), "/images/edits?x=1");
+        assert_eq!(
+            get_upstream(true, None, upstream_path("/codex/images/edits")).0,
+            "https://chatgpt.com/backend-api/codex/images/edits"
+        );
+    }
+
+    #[test]
+    fn image_limits_exclude_until_reset_and_never_fall_back_to_blocked_accounts() {
+        let now = Utc::now().timestamp();
+        let mut limits = ImageLimits::default();
+        let body = serde_json::json!({"error":{"type":"usage_limit_reached", "resets_at":now+3600,"limit_window_minutes":1440}});
+        let ids = vec!["a".into(), "b".into()];
+        let headers = reqwest::header::HeaderMap::new();
+        limits.record("a", body.to_string().as_bytes(), &headers, now);
+        assert_eq!(
+            select(&limits, &ids, &HashSet::new(), now).as_deref(),
+            Some("b")
+        );
+        limits.record("b", body.to_string().as_bytes(), &headers, now);
+        assert!(select(&limits, &ids, &HashSet::new(), now).is_none());
+        assert_eq!(
+            select(&limits, &ids, &HashSet::new(), now + 3600).as_deref(),
+            Some("a")
+        );
+        assert!(select(&limits, &ids, &ids.iter().cloned().collect(), now + 3600).is_none());
+    }
+
+    #[test]
+    fn retry_after_and_missing_reset_only_cool_images_briefly() {
+        let now = Utc::now().timestamp();
+        let mut limits = ImageLimits::default();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", "120".parse().unwrap());
+        limits.record("a", b"{}", &headers, now);
+        limits.record("b", b"{}", &reqwest::header::HeaderMap::new(), now);
+        assert_eq!(limits.blocked_until("a", now), Some(now + 120));
+        assert_eq!(limits.blocked_until("b", now), Some(now + 60));
+    }
+
+    #[tokio::test]
+    async fn image_exhaustion_reports_actual_earliest_reset() {
+        let now = Utc::now().timestamp();
+        let mut limits = ImageLimits::default();
+        for (id, seconds) in [("a", 3600), ("b", 1200), ("unrelated", 10)] {
+            limits.accounts.insert(
+                id.into(),
+                ImageLimit {
+                    resets_at: now + seconds,
+                    limit_window_minutes: Some(1440),
+                },
+            );
+        }
+        let response = exhausted(&limits, &["a".into(), "b".into()], now);
+        assert_eq!(response.status(), 429);
+        assert_eq!(response.headers()["retry-after"], "1200");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["scope"], "codex_images");
+        assert_eq!(v["error"]["resets_at"], now + 1200);
+    }
+
+    #[test]
+    fn persisted_limits_survive_restart_and_concurrent_stale_errors() {
+        let now = Utc::now().timestamp();
+        let dir = std::env::temp_dir().join(format!("image-limits-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("image-limits.json");
+        let mut limits = ImageLimits::default();
+        let body = serde_json::json!({"error":{"resets_at":now+3600,"limit_window_minutes":1440}})
+            .to_string();
+        limits.record(
+            "a",
+            body.as_bytes(),
+            &reqwest::header::HeaderMap::new(),
+            now,
+        );
+        limits.record("a", b"{}", &reqwest::header::HeaderMap::new(), now);
+        limits.save_to(&path).unwrap();
+        let loaded = ImageLimits::load_from(&path);
+        assert_eq!(loaded.blocked_until("a", now), Some(now + 3600));
+        assert_eq!(loaded.accounts["a"].limit_window_minutes, Some(1440));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn routing_keeps_current_text_quota_and_strict_routes_unchanged() {
+        let now = Utc::now().timestamp();
+        let account = |id: &str, kind: &str, anchor: bool| {
+            serde_json::json!({
+                "id":id, "name":id, "auth_json":{"tokens":{"access_token":"eyJ.test"}},
+                "created_at":Utc::now(), "kind":kind, "is_session_anchor":anchor,
+                "cached_quota":{
+                    "five_hour_left":0.0, "five_hour_reset":"later", "five_hour_reset_at":now+9999,
+                    "weekly_left":0.0, "weekly_reset":"later", "weekly_reset_at":now+99999,
+                    "plan_type":"team", "updated_at":Utc::now()
+                }
+            })
+        };
+        let store: AccountStore = serde_json::from_value(serde_json::json!({
+            "accounts":{"a":account("a","chatgpt_oauth",false),
+                "b":account("b","chatgpt_oauth",false),
+                "anchor":account("anchor","chatgpt_oauth",true),
+                "relay":account("relay","relay",false)},
+            "current":"a", "version":1
+        }))
+        .unwrap();
+        let before = serde_json::to_value(&store).unwrap();
+        let ids = candidates(&store, None);
+        assert_eq!(ids, ["a", "b", "anchor"]);
+        let mut limits = ImageLimits::default();
+        limits.record("a", b"{}", &reqwest::header::HeaderMap::new(), now);
+        assert_eq!(
+            select(&limits, &ids, &HashSet::new(), now).as_deref(),
+            Some("b")
+        );
+        assert_eq!(candidates(&store, Some("a")), ["a"]);
+        assert!(select(
+            &limits,
+            &candidates(&store, Some("a")),
+            &HashSet::new(),
+            now
+        )
+        .is_none());
+        assert!(candidates(&store, Some("relay")).is_empty());
+        assert_eq!(
+            serde_json::to_value(&store).unwrap(),
+            before,
+            "image routing must not change current, text quota, or OAuth identity"
+        );
+        let mut store = store;
+        store
+            .accounts
+            .get_mut("a")
+            .unwrap()
+            .image_auto_switch_enabled = false;
+        store
+            .accounts
+            .get_mut("b")
+            .unwrap()
+            .text_auto_switch_enabled = false;
+        assert!(!candidates(&store, None).contains(&"a".to_string()));
+        assert!(candidates(&store, None).contains(&"b".to_string()));
+        assert_eq!(candidates(&store, Some("a")), ["a"]); // explicit hard route
+    }
+
+    fn image_headers(limit: &str, used: &str, reset_at: i64) -> reqwest::header::HeaderMap {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("x-codex-active-limit", limit.parse().unwrap());
+        h.insert("x-codex-primary-used-percent", used.parse().unwrap());
+        h.insert("x-codex-primary-reset-at", reset_at.to_string().parse().unwrap());
+        h.insert("x-codex-primary-window-minutes", "1440".parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn only_imagegen_headers_are_recorded_as_image_usage() {
+        let now = 1_000_000;
+        let usage = image_usage_from_headers(&image_headers("imagegen_premium", "48", now + 600), now).unwrap();
+        assert_eq!(usage.used_percent, 48.0);
+        assert_eq!(usage.reset_at, Some(now + 600));
+        assert_eq!(usage.window_minutes, Some(1440));
+        assert!(image_usage_from_headers(&image_headers("codex", "48", now), now).is_none());
+        assert!(image_usage_from_headers(&reqwest::header::HeaderMap::new(), now).is_none());
+    }
+
+    #[test]
+    fn estimate_needs_a_clear_rise_and_counts_remaining_images() {
+        let now = 1_000_000;
+        let reset = now + 80_000;
+        let mut limits = ImageLimits::default();
+        let obs = |used: f64, at: i64| ImageUsage { used_percent: used, reset_at: Some(reset), window_minutes: Some(1440), observed_at: at };
+        // Lagging header: several images without a visible rise give no estimate.
+        for i in 0..5 { limits.observe_usage("a", obs(48.0, now + i), 1, "pro"); }
+        assert!(limits.images_per_percent("pro").is_none());
+        assert!(limits.snapshot(now + 10)["accounts"]["a"].get("estimated_remaining_images").is_none());
+        assert_eq!(limits.snapshot(now + 10)["accounts"]["a"]["used_percent"], 48.0);
+        // 20 more images moved the counter 48 -> 58: 2.4 images per percent (incl. the 5 lagged).
+        for i in 0..20 { limits.observe_usage("a", obs(if i == 19 { 58.0 } else { 48.0 }, now + 10 + i), 1, "pro"); }
+        let rate = limits.images_per_percent("pro").unwrap();
+        assert!((rate - 2.4).abs() < 1e-9, "{rate}");
+        let snap = limits.snapshot(now + 100);
+        assert_eq!(snap["accounts"]["a"]["estimated_window_images"], 240);
+        assert_eq!(snap["accounts"]["a"]["estimated_remaining_images"], 100);
+        // Other plans do not borrow this rate; a passed reset shows a refilled window.
+        assert!(limits.images_per_percent("plus").is_none());
+        let after = limits.snapshot(reset + 1);
+        assert_eq!(after["accounts"]["a"]["used_percent"], 0.0);
+        assert_eq!(after["accounts"]["a"]["usage_fresh"], false);
+    }
+
+    #[test]
+    fn new_window_restarts_image_counting() {
+        let now = 1_000_000;
+        let mut limits = ImageLimits::default();
+        let obs = |used: f64, reset: i64| ImageUsage { used_percent: used, reset_at: Some(reset), window_minutes: None, observed_at: now };
+        limits.observe_usage("a", obs(90.0, now + 100), 3, "plus");
+        limits.observe_usage("a", obs(1.0, now + 90_000), 2, "plus");
+        assert_eq!(limits.samples["a"].last().unwrap().images, 2);
+        assert!(limits.images_per_percent("plus").is_none());
+    }
+
+    #[test]
+    fn successful_image_counts_are_outputs_not_requests_and_roll_over_24h() {
+        let now = Utc::now().timestamp();
+        assert_eq!(output_image_count(br#"{"data":[{"b64_json":"abc"},{"url":"https://example.com/image"},{"b64_json":""},{}]}"#), 2);
+        assert_eq!(output_image_count(br#"{"error":{"message":"failed"}}"#), 0);
+        let mut limits = ImageLimits::default();
+        limits.accounts.insert(
+            "a".into(),
+            ImageLimit {
+                resets_at: now + 100,
+                limit_window_minutes: Some(1440),
+            },
+        );
+        limits.record_success("a", 2, now - 86401);
+        limits.record_success("a", 3, now);
+        assert_eq!(limits.blocked_until("a", now), Some(now + 100));
+        assert_eq!(limits.snapshot(now)["accounts"]["a"]["generated_24h"], 3);
+        limits.record_success("a", 1, now + 101);
+        assert!(limits.blocked_until("a", now + 101).is_none());
+        assert_eq!(
+            limits.snapshot(now + 101)["accounts"]["a"]["generated_24h"],
+            4
+        );
+        assert_eq!(
+            limits.snapshot(now + 86502)["accounts"]["a"]["generated_24h"],
+            0
+        );
+    }
+}

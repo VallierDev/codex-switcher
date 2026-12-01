@@ -167,6 +167,59 @@ interface UsageData {
 
 type FilterType = 'all' | 'sub' | 'google' | 'plus' | 'pro' | 'team' | 'free' | 'relay' | 'coding_plan' | 'third_party';
 
+interface ImageQuotaObservation {
+    resets_at?: number;
+    limit_window_minutes?: number;
+    last_success_at?: number;
+    generated_24h?: number;
+    used_percent?: number;
+    usage_fresh?: boolean;
+    usage_resets_at?: number;
+    usage_observed_at?: number;
+    estimated_remaining_images?: number;
+    estimated_window_images?: number;
+}
+
+function ImageQuotaItem({ quota }: { quota?: ImageQuotaObservation }) {
+    const limited = !!quota?.resets_at && quota.resets_at > Date.now() / 1000;
+    const countdown = useShortCountdown(limited ? quota?.resets_at : quota?.usage_resets_at);
+    const recovered = !!quota?.resets_at && !limited;
+    const known = !limited && typeof quota?.used_percent === 'number';
+    const remaining = limited ? 0 : known ? Math.max(0, Math.min(100, 100 - (quota?.used_percent ?? 0))) : undefined;
+    const color = remaining === undefined ? 'neutral' : remaining > 50 ? 'green' : remaining > 20 ? 'orange' : 'red';
+    const estimate = quota?.estimated_remaining_images;
+    const status = limited ? '受限' : recovered && !known ? '待验证' : quota?.last_success_at ? '最近成功' : '未知';
+    const observed = quota?.usage_observed_at ? new Date(quota.usage_observed_at * 1000).toLocaleTimeString() : null;
+    const title = [
+        '图片额度独立于常规额度，按 24 小时窗口计算。',
+        '百分比来自最近一次生图的上游响应，可能滞后。',
+        '张数按本机记录的出图数与百分比涨幅反算，与质量和尺寸有关，仅供参考。',
+        observed ? `最近观测：${observed}` : '',
+    ].filter(Boolean).join('\n');
+    return (
+        <div className={`quota-mini-card image-quota ${limited ? 'limited' : ''}`} title={title}>
+            {remaining !== undefined && <div className={`quota-mini-bg ${color}`} style={{ width: `${remaining}%` }} />}
+            <div className="quota-mini-content">
+                <span className="quota-label">图片额度</span>
+                <span className="quota-time">{limited || (known && quota?.usage_fresh) ? countdown : known ? '' : '剩余未知'}</span>
+                {known ? (
+                    <span className={`quota-percent ${color}`}>
+                        {typeof estimate === 'number' ? `约 ${estimate} 张 · ` : '估算中 · '}{Math.round(remaining ?? 0)}%
+                    </span>
+                ) : (
+                    <span className={`quota-percent ${limited ? 'red' : 'neutral'}`}>{status}</span>
+                )}
+            </div>
+            {(quota?.generated_24h != null || quota?.estimated_window_images != null) && (
+                <span className="image-generated-count">
+                    {quota?.generated_24h != null ? `近24h 已记录 ${quota.generated_24h}张` : ''}
+                    {quota?.estimated_window_images != null ? `${quota?.generated_24h != null ? ' · ' : ''}每窗口约 ${quota.estimated_window_images} 张` : ''}
+                </span>
+            )}
+        </div>
+    );
+}
+
 interface AccountListProps {
     accounts: Account[];
     currentId: string | null;
@@ -197,6 +250,18 @@ export function AccountList({
     onRefreshComplete,
 }: AccountListProps) {
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+    const [rotationBusy, setRotationBusy] = useState<Set<string>>(new Set());
+    const setRotation = async (id: string, pool: 'text' | 'image', enabled: boolean) => {
+        setRotationBusy(prev => new Set(prev).add(id));
+        try {
+            await invoke('set_account_rotation', { id, pool, enabled });
+            await onRefreshComplete?.();
+        } catch (error) {
+            setPushToast({ type: 'error', text: String(error) });
+        } finally {
+            setRotationBusy(prev => { const next = new Set(prev); next.delete(id); return next; });
+        }
+    };
     const [refreshingIds, setRefreshingIds] = useState<Set<string>>(new Set());
     const [copiedId, setCopiedId] = useState<string | null>(null);
     const [switchingIds, setSwitchingIds] = useState<Set<string>>(new Set());
@@ -833,6 +898,20 @@ export function AccountList({
         );
     };
 
+    const [imageQuotas, setImageQuotas] = useState<Record<string, ImageQuotaObservation>>({});
+    useEffect(() => {
+        let disposed = false;
+        const refresh = async () => {
+            try {
+                const result = await invoke<{ accounts: Record<string, ImageQuotaObservation> }>('get_image_quotas');
+                if (!disposed) setImageQuotas(result.accounts ?? {});
+            } catch { /* Keep the last observed image state on temporary Server errors. */ }
+        };
+        void refresh();
+        const timer = window.setInterval(() => { void refresh(); }, 15000);
+        return () => { disposed = true; window.clearInterval(timer); };
+    }, []);
+
     const QuotaItem = ({ label, percentage, reset, resetAt }: { label: string, percentage: number | undefined, reset: string | undefined, resetAt?: number }) => {
         const countdown = useShortCountdown(resetAt);
         if (percentage === undefined) return (
@@ -1105,6 +1184,13 @@ export function AccountList({
                                     </div>
                                 </div>
                                 <div className={`col-quota-merged ${kind === 'antigravity_oauth' ? 'google-quota-column' : ''}`}>
+                                    {kind === 'chatgpt_oauth' && <div className="rotation-pools"
+                                        title="控制自动切号候选，不中断已有会话；手动切换和显式绑定不受此开关限制。">
+                                        <label><input type="checkbox" checked={acc.text_auto_switch_enabled !== false}
+                                            disabled={rotationBusy.has(acc.id)} onChange={e => void setRotation(acc.id, 'text', e.target.checked)} />常规切号</label>
+                                        <label><input type="checkbox" checked={acc.image_auto_switch_enabled !== false}
+                                            disabled={rotationBusy.has(acc.id)} onChange={e => void setRotation(acc.id, 'image', e.target.checked)} />生图切号</label>
+                                    </div>}
                                     {effectiveKind(acc) === 'relay' ? (
                                         <>{<RelayQuotaItem account={acc} cache={relayUsageMap[acc.id]} />} {/28100/.test(acc.relay_base_url || '') && <AgyRelayModelQuotas cache={relayUsageMap[acc.id]} models={relayCurrent.models} />}</>
                                     ) : effectiveKind(acc) === 'antigravity_oauth' ? (
@@ -1130,12 +1216,13 @@ export function AccountList({
                                                 />
                                             )}
                                             {kind === 'chatgpt_oauth' && (
-                                                <CreditsQuotaItem balance={usage.credits_balance} />
+                                                <><CreditsQuotaItem balance={usage.credits_balance} /><ImageQuotaItem quota={imageQuotas[acc.id]} /></>
                                             )}
                                         </div>
                                     ) : kind === 'chatgpt_oauth' ? (
                                         <div className="quota-grid">
                                             <CreditsQuotaItem />
+                                            <ImageQuotaItem quota={imageQuotas[acc.id]} />
                                         </div>
                                     ) : <span className="quota-empty">未获取数据</span>}
                                 </div>

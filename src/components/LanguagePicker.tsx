@@ -8,7 +8,7 @@ import {
   setLocalePreference,
 } from '../i18n';
 
-export function LanguagePicker() {
+export function LanguagePicker({ showLabel = false }: { showLabel?: boolean }) {
   const [open, setOpen] = useState(false);
   const pickerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -43,7 +43,7 @@ export function LanguagePicker() {
       <button
         ref={triggerRef}
         type="button"
-        className="language-picker-trigger"
+        className={`language-picker-trigger${showLabel ? ' with-label' : ''}`}
         title="切换语言"
         aria-label="切换语言"
         aria-expanded={open}
@@ -51,6 +51,7 @@ export function LanguagePicker() {
         onClick={() => setOpen(value => !value)}
       >
         <span aria-hidden="true">{activeLocale.flag}</span>
+        {showLabel && <span className="language-picker-name" lang={activeLocale.code} translate="no">{activeLocale.nativeName}</span>}
       </button>
       {open && <div className="language-picker-menu" role="menu">
         <button type="button" role="menuitem" onClick={() => setLocalePreference(AUTO_LOCALE)}

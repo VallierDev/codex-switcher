@@ -182,6 +182,46 @@ async fn route(
     if path == "/quotas" && method == Method::GET {
         return handle_list_quota(&state);
     }
+    if path == "/session-anchor" && method == Method::POST {
+        #[derive(Deserialize)]
+        struct AnchorReport {
+            id: String,
+            #[serde(default = "default_active")]
+            active: bool,
+        }
+        fn default_active() -> bool {
+            true
+        }
+        let bytes = match req.into_body().collect().await {
+            Ok(body) => body.to_bytes(),
+            Err(e) => return err_resp(e.to_string()),
+        };
+        let Ok(report) = serde_json::from_slice::<AnchorReport>(&bytes) else {
+            return json_resp(StatusCode::BAD_REQUEST, json!({"error": "invalid anchor report"}));
+        };
+        let known = state.store.lock().ok().is_some_and(|s| s.accounts.contains_key(&report.id));
+        if !known {
+            return json_resp(StatusCode::NOT_FOUND, json!({"error": "account not found"}));
+        }
+        if report.active {
+            crate::client_anchors::report(&report.id, chrono::Utc::now().timestamp());
+        } else {
+            crate::client_anchors::clear(&report.id);
+        }
+        return json_resp(StatusCode::OK, json!({"ok": true}));
+    }
+    if path == "/image-quotas" && method == Method::GET {
+        return json_resp(StatusCode::OK, crate::proxy::image_quota_snapshot());
+    }
+    if path == "/image-history" && method == Method::GET {
+        let query: std::collections::HashMap<_,_> = url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).into_owned().collect();
+        let days=query.get("days").and_then(|v|v.parse::<u32>().ok()).unwrap_or(7).clamp(1,90);
+        let account=query.get("account_id").cloned();
+        return match tauri::async_runtime::spawn_blocking(move || crate::image_history::report(days,account.as_deref())).await {
+            Ok(report)=>json_resp(StatusCode::OK,serde_json::to_value(report).unwrap()),
+            Err(e)=>err_resp(e.to_string()),
+        };
+    }
 
     if path == "/skills" && method == Method::GET {
         return handle_list_skills();
@@ -254,6 +294,19 @@ async fn route(
         let sub = parts.next();
         if !id.is_empty() {
             match (method.clone(), sub) {
+                (Method::POST, Some("rotation")) => {
+                    let bytes=match req.into_body().collect().await { Ok(body)=>body.to_bytes(),Err(e)=>return err_resp(e.to_string()) };
+                    #[derive(Deserialize)] struct Patch {pool:String,enabled:bool}
+                    let patch:Patch=match serde_json::from_slice(&bytes) {Ok(p)=>p,Err(e)=>return json_resp(StatusCode::BAD_REQUEST,json!({"error":e.to_string()}))};
+                    if !matches!(patch.pool.as_str(),"text"|"image") { return json_resp(StatusCode::BAD_REQUEST,json!({"error":"Invalid rotation pool"})); }
+                    let mut store=match state.store.lock() {Ok(s)=>s,Err(e)=>return err_resp(e.to_string())};
+                    let Some(a)=store.accounts.get_mut(id) else {return json_resp(StatusCode::NOT_FOUND,json!({"error":"Account not found"}));};
+                    if !a.is_chatgpt_oauth() {return json_resp(StatusCode::BAD_REQUEST,json!({"error":"Not a ChatGPT account"}));}
+                    if patch.pool=="text" {a.text_auto_switch_enabled=patch.enabled;} else {a.image_auto_switch_enabled=patch.enabled;}
+                    a.routing_prefs_revision=a.routing_prefs_revision.saturating_add(1);
+                    let prefs=crate::remote_client::RotationPrefs::from_account(a);
+                    return match store.save() {Ok(())=>json_resp(StatusCode::OK,json!(prefs)),Err(e)=>err_resp(e)};
+                }
                 (Method::GET, Some("token")) => return handle_get_token(&state, id),
                 (Method::GET, Some("antigravity-token")) => {
                     return handle_antigravity_token(&state, id, false).await;
@@ -339,6 +392,7 @@ fn handle_list_quota(state: &ApiState) -> Response<ResponseBody> {
                 "cached_quota": a.cached_quota,
                 "antigravity_model_quotas": a.auth_json.get("model_quotas").cloned(),
                 "window_priming": a.window_priming,
+                "rotation": crate::remote_client::RotationPrefs::from_account(a),
                 "is_banned": a.is_banned,
                 "is_token_invalid": a.is_token_invalid,
                 "is_logged_out": a.is_logged_out,
@@ -809,6 +863,10 @@ async fn handle_upsert(state: &ApiState, req: Request<Incoming>) -> Response<Res
         let mut to_write = incoming;
         to_write.id = final_id.clone();
         if let Some(old) = store.accounts.get(&final_id) {
+            // The atomic /rotation endpoint owns these flags, not stale upserts.
+            to_write.text_auto_switch_enabled=old.text_auto_switch_enabled;
+            to_write.image_auto_switch_enabled=old.image_auto_switch_enabled;
+            to_write.routing_prefs_revision=old.routing_prefs_revision;
             // Client 只保存 Google 账号的无密钥镜像。用户在 Client 修改备注/
             // 到期日或手动点“推送 Server”时，普通 upsert 也可能被触发。
             // Server 是 Google refresh token 的唯一写者：无 token 镜像只允许更新

@@ -11,6 +11,55 @@ use serde_json::Value;
 use crate::account::Account;
 
 const AUTH_HEADER: &str = "X-Auth-Token";
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct RotationPrefs { pub text: bool, pub image: bool, pub revision: u64 }
+impl RotationPrefs {
+    pub fn from_account(a:&Account)->Self { Self {text:a.text_auto_switch_enabled,image:a.image_auto_switch_enabled,revision:a.routing_prefs_revision} }
+    pub fn apply(&self,a:&mut Account) {
+        if self.revision>=a.routing_prefs_revision {
+            a.text_auto_switch_enabled=self.text;a.image_auto_switch_enabled=self.image;a.routing_prefs_revision=self.revision;
+        }
+    }
+}
+pub async fn set_rotation(base:&str,secret:&str,id:&str,pool:&str,enabled:bool)->Result<RotationPrefs,String> {
+    client()?.post(format!("{}/accounts/{}/rotation",trim_url(base),id)).header(AUTH_HEADER,secret)
+        .json(&serde_json::json!({"pool":pool,"enabled":enabled})).send().await.map_err(|e|e.to_string())?
+        .error_for_status().map_err(|e|e.to_string())?.json().await.map_err(|e|e.to_string())
+}
+
+pub async fn fetch_image_history(base: &str, secret: &str, days: u32, account: Option<&str>) -> Result<crate::image_history::Report,String> {
+    let mut url=url::Url::parse(&format!("{}/image-history",trim_url(base))).map_err(|e|e.to_string())?;
+    url.query_pairs_mut().append_pair("days",&days.clamp(1,90).to_string());
+    if let Some(id)=account { url.query_pairs_mut().append_pair("account_id",id); }
+    // History is a read-only, potentially large response over ZeroTier. Do not
+    // reuse the 2s health probe or the 10s inference-control timeout here.
+    Client::builder().no_proxy().connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(40))
+        .build().map_err(|e|e.to_string())?.get(url).header(AUTH_HEADER,secret).send().await.map_err(|e|e.to_string())?
+        .error_for_status().map_err(|e|e.to_string())?.json().await.map_err(|e|e.to_string())
+}
+
+pub async fn fetch_image_history_best(primary:&str,fallback:&str,secret:&str,days:u32,account:Option<&str>)->Result<crate::image_history::Report,String> {
+    let primary=primary.trim();let fallback=fallback.trim();
+    if primary.is_empty() { return fetch_image_history(fallback,secret,days,account).await; }
+    if fallback.is_empty() || fallback==primary { return fetch_image_history(primary,secret,days,account).await; }
+    // Race the authenticated data request itself. A slow /health response must
+    // not hide valid history, nor alter routing/cache used by active sessions.
+    use futures_util::future::{select,Either};
+    let a=fetch_image_history(primary,secret,days,account);let b=fetch_image_history(fallback,secret,days,account);
+    futures_util::pin_mut!(a,b);
+    match select(a,b).await {
+        Either::Left((Ok(report),_))|Either::Right((Ok(report),_))=>Ok(report),
+        Either::Left((Err(_),other))=>other.await,
+        Either::Right((Err(_),other))=>other.await,
+    }
+}
+
+pub async fn fetch_image_quota(base_url: &str, secret: &str) -> Result<Value, String> {
+    let response = client()?.get(format!("{}/image-quotas", trim_url(base_url)))
+        .header(AUTH_HEADER, secret).send().await.map_err(|e| e.to_string())?;
+    response.error_for_status().map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())
+}
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 const PROBE_TIMEOUT_SECS: u64 = 2;
 // 之前 60s：每分钟一次重探，破网情况下每分钟烧一次 2s LAN timeout（即便已经知道 LAN
@@ -290,6 +339,8 @@ pub async fn fetch_antigravity_token(
 #[derive(Debug, Clone, Deserialize)]
 pub struct RemoteQuotaEntry {
     pub id: String,
+    #[serde(default)]
+    pub rotation: Option<RotationPrefs>,
     #[serde(default)]
     pub cached_quota: Option<crate::account::CachedQuota>,
     #[serde(default)]
@@ -932,6 +983,21 @@ pub async fn push_solo_switch(
 }
 
 /// 拉取指定账号最新的 auth_json（Server 侧保活已保证新鲜）
+/// Tell the Server which account is this Mac's phone anchor (or that it no longer
+/// is), so the Server's routing keeps the anchor's text reserve as well.
+pub async fn report_session_anchor(base_url: &str, secret: &str, id: &str, active: bool) -> Result<(), String> {
+    client()?
+        .post(format!("{}/session-anchor", trim_url(base_url)))
+        .header(AUTH_HEADER, secret)
+        .json(&serde_json::json!({"id": id, "active": active}))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub async fn fetch_token(base_url: &str, secret: &str, id: &str) -> Result<RemoteToken, String> {
     let url = format!("{}/accounts/{}/token", trim_url(base_url), id);
     let resp = client()?
@@ -975,4 +1041,29 @@ pub async fn refresh_token_now(
     resp.json::<RemoteToken>()
         .await
         .map_err(|e| format!("解析 refresh-token 响应失败: {}", e))
+}
+
+#[cfg(test)]
+mod image_history_transport_tests {
+    use super::*;
+    #[tokio::test]
+    async fn history_uses_data_endpoint_without_short_health_probe() {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address=listener.local_addr().unwrap();
+        let server=tokio::spawn(async move {
+            let (mut stream,_)=listener.accept().await.unwrap();let mut buf=[0u8;8192];let n=stream.read(&mut buf).await.unwrap();
+            let request=String::from_utf8_lossy(&buf[..n]);
+            assert!(request.starts_with("GET /image-history?days=7&account_id=test-account "));
+            assert!(request.to_lowercase().contains("x-auth-token: test-secret"));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let body=serde_json::json!({"timezone":"Asia/Taipei","from_day":"2026-11-29","rows":[],"recent":[],"sources":["local"],"warnings":[]}).to_string();
+            let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let unavailable=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad=unavailable.local_addr().unwrap();drop(unavailable);
+        let report=fetch_image_history_best(&format!("http://{bad}"),&format!("http://{address}"),"test-secret",7,Some("test-account")).await.unwrap();
+        assert_eq!(report.timezone,"Asia/Taipei");server.await.unwrap();
+    }
 }

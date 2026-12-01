@@ -48,6 +48,7 @@ export interface AppSettings {
     priority_account_id?: string | null;
     priority_revision?: number;
     protect_session_anchor?: boolean;
+    session_anchor_text_reserve_percent?: number;
     auto_reload_ide: boolean;
     primary_ide: string;
     use_pkill_restart: boolean;
@@ -129,6 +130,8 @@ export interface Account {
     relay_category?: 'aggregator' | 'coding_plan' | 'third_party' | null;
     /** 手机锚（Codex.app 手机远程连接绑定）。整个 store 强约束最多一个 true。 */
     is_session_anchor?: boolean;
+    text_auto_switch_enabled?: boolean;
+    image_auto_switch_enabled?: boolean;
 }
 
 /** 解析有效 kind：与 Rust 端 `Account::effective_kind()` 行为一致

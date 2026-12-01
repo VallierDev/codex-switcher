@@ -660,6 +660,15 @@
     opacity: 0.5;
 }
 
+.quota-mini-card.image-quota { grid-column: 1 / -1; }
+.quota-mini-card.image-quota.limited { border-color: var(--border-color); }
+.quota-mini-card.image-quota.limited .quota-percent.red { color: var(--text-muted); }
+.quota-mini-card.image-quota { height: auto; min-height: 24px; flex-wrap: wrap; padding-top: 3px; padding-bottom: 3px; }
+.image-generated-count { position: relative; z-index: 1; width: 100%; font-size: 10px; color: var(--text-muted); }
+.rotation-pools { display: flex; gap: 16px; align-items: center; margin: 1px 0 5px; font-size: 11px; color: var(--text-secondary); }
+.rotation-pools label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.rotation-pools input { margin: 0; accent-color: var(--primary-color); }
+
 .quota-mini-card.credits {
     background: rgba(245, 158, 11, 0.055);
     border-color: rgba(245, 158, 11, 0.22);
