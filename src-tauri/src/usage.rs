@@ -173,6 +173,108 @@ impl UsageDisplay {
 pub struct UsageFetcher;
 
 impl UsageFetcher {
+    /// 拉取 Team / Business 工作区显示名与当前席位角色（`account-owner` / `standard-user`）。
+    /// 仅在本地尚未缓存 `workspace_name` 或 `workspace_role` 时按需调用一次，失败静默返回 None。
+    pub async fn fetch_workspace_meta(
+        access_token: &str,
+        account_id: &str,
+    ) -> Option<(Option<String>, Option<String>)> {
+        let client = usage_client();
+        let resp = client
+            .get("https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27")
+            .header("Authorization", format!("Bearer {}", access_token))
+            .header("ChatGPT-Account-Id", account_id)
+            .header("User-Agent", crate::codex_ua::codex_user_agent())
+            .header("originator", crate::codex_ua::CODEX_ORIGINATOR)
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: Value = resp.json().await.ok()?;
+        let entry = body.get("accounts")?.get(account_id)?.get("account")?;
+        let name = entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let role = entry
+            .get("account_user_role")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if name.is_none() && role.is_none() {
+            None
+        } else {
+            Some((name, role))
+        }
+    }
+
+    /// 如果该 Team/Business 账号尚未缓存工作区名或角色，自动拉取一次并同步回写到同组其他席位。
+    /// 返回是否修改了 store。
+    pub async fn backfill_workspace_meta(
+        store: &std::sync::Arc<std::sync::Mutex<crate::account::AccountStore>>,
+        id: &str,
+        plan_type: &str,
+        access_token: &str,
+        ws_id: Option<&str>,
+    ) -> bool {
+        let plan = plan_type.to_lowercase();
+        if plan.is_empty()
+            || matches!(plan.as_str(), "free" | "plus" | "pro" | "go" | "prolite")
+        {
+            return false;
+        }
+        let Some(ws_id) = ws_id.filter(|s| !s.trim().is_empty()) else {
+            return false;
+        };
+        let needs_fetch = store
+            .lock()
+            .ok()
+            .and_then(|s| {
+                s.accounts
+                    .get(id)
+                    .map(|a| a.workspace_name.is_none() || a.workspace_role.is_none())
+            })
+            .unwrap_or(false);
+        if !needs_fetch {
+            return false;
+        }
+        let Some((ws_name, ws_role)) = Self::fetch_workspace_meta(access_token, ws_id).await else {
+            return false;
+        };
+        let Ok(mut s) = store.lock() else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(acc) = s.accounts.get_mut(id) {
+            if ws_name.is_some() && acc.workspace_name != ws_name {
+                acc.workspace_name = ws_name.clone();
+                changed = true;
+            }
+            if ws_role.is_some() && acc.workspace_role != ws_role {
+                acc.workspace_role = ws_role.clone();
+                changed = true;
+            }
+        }
+        if let Some(name) = ws_name.as_deref() {
+            for other in s.accounts.values_mut() {
+                if other.workspace_name.is_none()
+                    && crate::account::AccountStore::extract_account_id(&other.auth_json)
+                        .as_deref()
+                        == Some(ws_id)
+                {
+                    other.workspace_name = Some(name.to_string());
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// 从 API 获取用量 (直接使用提供的 Token，不读取 auth.json)
     pub async fn fetch_usage_direct(
         access_token: String,

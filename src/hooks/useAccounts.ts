@@ -134,6 +134,12 @@ export interface Account {
     is_session_anchor?: boolean;
     text_auto_switch_enabled?: boolean;
     image_auto_switch_enabled?: boolean;
+    workspace_name?: string | null;
+    workspace_role?: string | null;
+    empty_response_streak?: number;
+    last_empty_response_at?: number | null;
+    routing_override?: string | null;
+    proxy_node?: string | null;
 }
 
 /** 解析有效 kind：与 Rust 端 `Account::effective_kind()` 行为一致

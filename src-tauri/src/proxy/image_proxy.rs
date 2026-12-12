@@ -50,6 +50,27 @@ pub(super) struct ImageLimits {
     usage: BTreeMap<String, ImageUsage>,
     #[serde(default)]
     samples: BTreeMap<String, Vec<UsageSample>>,
+    #[serde(skip)]
+    dispatch_seq: u64,
+    #[serde(skip)]
+    last_dispatched: BTreeMap<String, u64>,
+    #[serde(skip)]
+    proxy_cooldowns: BTreeMap<String, i64>,
+}
+
+const PROXY_CONNECT_COOLDOWN_SECS: i64 = 300;
+
+/// True when the transport error occurred during SOCKS5/TCP/TLS connect before
+/// OpenAI could possibly have accepted the image generation job.
+fn is_pre_send_connect_failure(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("tls handshake eof")
+        || lower.contains("error trying to connect")
+        || lower.contains("tcp connect error")
+        || lower.contains("connection refused")
+        || lower.contains("socks5")
+        || lower.contains("fail-closed")
+        || lower.contains("proxy node")
 }
 
 fn header_f64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<f64> {
@@ -109,10 +130,26 @@ impl ImageLimits {
     }
 
     fn blocked_until(&self, id: &str, now: i64) -> Option<i64> {
-        self.accounts
+        let quota_until = self
+            .accounts
             .get(id)
             .map(|q| q.resets_at)
-            .filter(|t| *t > now)
+            .filter(|t| *t > now);
+        let proxy_until = self.proxy_cooldowns.get(id).copied().filter(|t| *t > now);
+        match (quota_until, proxy_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn record_proxy_cooldown(&mut self, id: &str, now: i64, secs: i64) {
+        let until = now + secs.max(30);
+        let entry = self.proxy_cooldowns.entry(id.to_string()).or_insert(until);
+        if until > *entry {
+            *entry = until;
+        }
     }
 
     fn record(&mut self, id: &str, body: &[u8], headers: &reqwest::header::HeaderMap, now: i64) {
@@ -225,6 +262,7 @@ impl ImageLimits {
     }
 
     fn record_success(&mut self, id: &str, count: usize, now: i64) {
+        self.proxy_cooldowns.remove(id);
         if count == 0 {
             return;
         }
@@ -235,6 +273,39 @@ impl ImageLimits {
         let events = self.successes.entry(id.to_string()).or_default();
         events.retain(|(at, _)| *at > now - 86400);
         events.push((now, count));
+    }
+
+    fn fresh_used_percent(&self, id: &str, now: i64) -> f64 {
+        match self.usage.get(id) {
+            Some(u) if !u.reset_at.is_some_and(|reset| now >= reset) => u.used_percent,
+            _ => 0.0,
+        }
+    }
+
+    fn generated_24h(&self, id: &str, now: i64) -> usize {
+        self.successes.get(id).map_or(0, |events| {
+            events
+                .iter()
+                .filter(|(at, _)| *at > now - 86400)
+                .map(|(_, n)| *n)
+                .sum()
+        })
+    }
+
+    /// Lower key = preferred for the next image request:
+    /// 1) lower fresh 24h used_percent (tenths of a percent)
+    /// 2) fewer confirmed images in the last 24h (handles lagging headers)
+    /// 3) least recently dispatched (spreads concurrent bursts round-robin)
+    fn balance_key(&self, id: &str, now: i64) -> (u32, usize, u64) {
+        let used_tenths = (self.fresh_used_percent(id, now).clamp(0.0, 100.0) * 10.0).round() as u32;
+        let generated = self.generated_24h(id, now);
+        let last_seq = self.last_dispatched.get(id).copied().unwrap_or(0);
+        (used_tenths, generated, last_seq)
+    }
+
+    fn mark_dispatched(&mut self, id: &str) {
+        self.dispatch_seq = self.dispatch_seq.saturating_add(1);
+        self.last_dispatched.insert(id.to_string(), self.dispatch_seq);
     }
 }
 
@@ -311,7 +382,8 @@ async fn successful_response(
         if !matches!(
             key.as_str(),
             "transfer-encoding" | "content-length" | "connection"
-        ) {
+        ) && !super::is_private_upstream_response_header(key.as_str())
+        {
             builder = builder.header(key, value);
         }
     }
@@ -473,26 +545,33 @@ fn candidates(store: &AccountStore, hard: Option<&str>) -> Vec<String> {
                         .is_some_and(|q| matches!(q.plan_type.as_str(), "free" | "unknown")))
         })
         .collect();
-    // Protect the phone anchor, independently of text quota scoring.
-    accounts.sort_by_key(|a| {
-        (
-            store.settings.protect_session_anchor && crate::is_routing_anchor(a),
-            store.current.as_deref() != Some(a.id.as_str()),
-            a.id.clone(),
-        )
-    });
+    // Image quota is an independent pool from text/Codex.app quota, so session
+    // anchors participate equally in image generation rather than being parked last.
+    accounts.sort_by_key(|a| (store.current.as_deref() != Some(a.id.as_str()), a.id.clone()));
     accounts.into_iter().map(|a| a.id.clone()).collect()
 }
 
+#[cfg(test)]
 fn select(
     limits: &ImageLimits,
     ids: &[String],
     tried: &HashSet<String>,
     now: i64,
 ) -> Option<String> {
+    select_balanced(limits, ids, tried, now)
+}
+
+fn select_balanced(
+    limits: &ImageLimits,
+    ids: &[String],
+    tried: &HashSet<String>,
+    now: i64,
+) -> Option<String> {
     ids.iter()
-        .find(|id| !tried.contains(*id) && limits.blocked_until(id, now).is_none())
-        .cloned()
+        .enumerate()
+        .filter(|(_, id)| !tried.contains(*id) && limits.blocked_until(id, now).is_none())
+        .min_by_key(|(idx, id)| (limits.balance_key(id, now), *idx))
+        .map(|(_, id)| id.clone())
 }
 
 fn exhausted(limits: &ImageLimits, ids: &[String], now: i64) -> Response<ProxyBody> {
@@ -626,34 +705,41 @@ pub(super) async fn handle(
     let mut tried = HashSet::new();
     let request_id = uuid::Uuid::new_v4().to_string();
     let mut last_auth_error = None;
+    let mut last_connect_error = None;
     loop {
         let id = match state.image_limits.lock() {
-            Ok(limits) => match select(&limits, &ids, &tried, Utc::now().timestamp()) {
-                Some(id) => id,
-                None => {
-                    if last_auth_error.is_some() { return last_auth_error.unwrap(); }
-                    let mut event = history_template(
-                        state,
-                        &request_id,
-                        if ids.len() == 1 { &ids[0] } else { "" },
-                        path,
-                        headers,
-                        body,
-                    );
-                    if event.account_id.is_empty() {
-                        event.account_name = "Account pool".into();
+            Ok(mut limits) => {
+                let now = Utc::now().timestamp();
+                match select_balanced(&limits, &ids, &tried, now) {
+                    Some(id) => {
+                        limits.mark_dispatched(&id);
+                        id
                     }
-                    event.outcome = "local_block".into();
-                    event.status = Some(429);
-                    event.resets_at = ids
-                        .iter()
-                        .filter_map(|id| limits.blocked_until(id, Utc::now().timestamp()))
-                        .min();
-                    crate::image_history::append(&event);
-                    return last_auth_error
-                        .unwrap_or_else(|| exhausted(&limits, &ids, Utc::now().timestamp()));
+                    None => {
+                        if let Some(err_resp) = last_connect_error { return err_resp; }
+                        if last_auth_error.is_some() { return last_auth_error.unwrap(); }
+                        let mut event = history_template(
+                            state,
+                            &request_id,
+                            if ids.len() == 1 { &ids[0] } else { "" },
+                            path,
+                            headers,
+                            body,
+                        );
+                        if event.account_id.is_empty() {
+                            event.account_name = "Account pool".into();
+                        }
+                        event.outcome = "local_block".into();
+                        event.status = Some(429);
+                        event.resets_at = ids
+                            .iter()
+                            .filter_map(|id| limits.blocked_until(id, now))
+                            .min();
+                        crate::image_history::append(&event);
+                        return last_auth_error.unwrap_or_else(|| exhausted(&limits, &ids, now));
+                    }
                 }
-            },
+            }
             Err(_) => return error_response(StatusCode::SERVICE_UNAVAILABLE, "生图限额锁不可用"),
         };
         tried.insert(id.clone());
@@ -680,6 +766,21 @@ pub(super) async fn handle(
         .await
         {
             Ok(response) => response,
+            Err(err) if is_pre_send_connect_failure(&err) && hard.is_none() => {
+                let now = Utc::now().timestamp();
+                if let Ok(mut limits) = state.image_limits.lock() {
+                    limits.record_proxy_cooldown(&id, now, PROXY_CONNECT_COOLDOWN_SECS);
+                }
+                eprintln!(
+                    "[ImageQuota] account={} 代理/TLS 握手失败（未发往上游），冷却 {}s 并切下一个健康号: {}",
+                    id, PROXY_CONNECT_COOLDOWN_SECS, err
+                );
+                last_connect_error = Some(error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "生图连接中断，结果未知；未自动重发",
+                ));
+                continue;
+            }
             // Unknown outcome: no automatic replay of a potentially accepted image job.
             Err(_) => {
                 return error_response(
@@ -930,12 +1031,12 @@ mod tests {
         .unwrap();
         let before = serde_json::to_value(&store).unwrap();
         let ids = candidates(&store, None);
-        assert_eq!(ids, ["a", "b", "anchor"]);
+        assert_eq!(ids, ["a", "anchor", "b"]);
         let mut limits = ImageLimits::default();
         limits.record("a", b"{}", &reqwest::header::HeaderMap::new(), now);
         assert_eq!(
             select(&limits, &ids, &HashSet::new(), now).as_deref(),
-            Some("b")
+            Some("anchor")
         );
         assert_eq!(candidates(&store, Some("a")), ["a"]);
         assert!(select(
@@ -1050,5 +1151,73 @@ mod tests {
             limits.snapshot(now + 86502)["accounts"]["a"]["generated_24h"],
             0
         );
+    }
+
+    #[test]
+    fn select_balances_by_used_percent_then_24h_count_and_dispatch_order() {
+        let now = 1_000_000;
+        let mut limits = ImageLimits::default();
+        let ids: Vec<String> = vec!["a".into(), "b".into(), "c".into(), "anchor".into()];
+
+        // 1) All unused: concurrent dispatches spread round-robin across all accounts including anchor.
+        let mut first_wave = Vec::new();
+        for _ in 0..4 {
+            let picked = select_balanced(&limits, &ids, &HashSet::new(), now).unwrap();
+            limits.mark_dispatched(&picked);
+            first_wave.push(picked);
+        }
+        assert_eq!(first_wave, vec!["a", "b", "c", "anchor"]);
+
+        // 2) Lower fresh used_percent wins over lower id.
+        let obs = |used: f64, reset: i64| ImageUsage {
+            used_percent: used,
+            reset_at: Some(reset),
+            window_minutes: Some(1440),
+            observed_at: now,
+        };
+        limits.observe_usage("a", obs(20.0, now + 3600), 10, "team");
+        limits.observe_usage("b", obs(5.0, now + 3600), 5, "team");
+        limits.observe_usage("c", obs(12.0, now + 3600), 8, "team");
+        limits.observe_usage("anchor", obs(15.0, now + 3600), 6, "team");
+        assert_eq!(
+            select_balanced(&limits, &ids, &HashSet::new(), now).as_deref(),
+            Some("b")
+        );
+
+        // 3) Same used_percent: fewer 24h confirmed images wins (handles lagging headers).
+        limits.observe_usage("b", obs(12.0, now + 3600), 0, "team");
+        limits.record_success("b", 10, now);
+        limits.record_success("c", 3, now);
+        assert_eq!(
+            select_balanced(&limits, &ids, &HashSet::new(), now).as_deref(),
+            Some("c")
+        );
+
+        // 4) Expired usage window resets effective used_percent to 0%.
+        limits.observe_usage("a", obs(80.0, now - 10), 0, "team");
+        assert_eq!(
+            select_balanced(&limits, &ids, &HashSet::new(), now).as_deref(),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn proxy_connect_failure_cools_down_account_and_skips_it() {
+        assert!(is_pre_send_connect_failure("转发请求失败: error sending request ... tls handshake eof"));
+        assert!(is_pre_send_connect_failure("socks5 127.0.0.1:40001 connect failed"));
+        assert!(is_pre_send_connect_failure("账号绑定的出口节点 foo 不在本地节点表（fail-closed）"));
+        assert!(!is_pre_send_connect_failure("unexpected eof while reading response body"));
+
+        let mut limits = ImageLimits::default();
+        let ids: Vec<String> = ["bad".into(), "good".into()].into();
+        let now = 2_000_000;
+        limits.record_proxy_cooldown("bad", now, 300);
+        assert_eq!(limits.blocked_until("bad", now), Some(now + 300));
+        assert_eq!(
+            select_balanced(&limits, &ids, &HashSet::new(), now).as_deref(),
+            Some("good")
+        );
+        // After cooldown expires, account becomes eligible again.
+        assert_eq!(limits.blocked_until("bad", now + 301), None);
     }
 }

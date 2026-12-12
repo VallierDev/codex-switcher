@@ -179,8 +179,23 @@ async fn route(
             };
         }
     }
+    if path == "/identity" && method == Method::GET {
+        // 实时读本机 codex 身份，供 client / solo 统一出站指纹。
+        let identity = tokio::task::spawn_blocking(crate::client_identity::detect_local)
+            .await
+            .unwrap_or_default();
+        return json_resp(StatusCode::OK, json!(identity));
+    }
     if path == "/quotas" && method == Method::GET {
         return handle_list_quota(&state);
+    }
+    if path == "/concurrency" && method == Method::GET {
+        let names = state
+            .store
+            .lock()
+            .map(|store| store.accounts.values().map(|a| (a.id.clone(), a.name.clone())).collect())
+            .unwrap_or_default();
+        return json_resp(StatusCode::OK, crate::concurrency::snapshot(&names));
     }
     if path == "/session-anchor" && method == Method::POST {
         #[derive(Deserialize)]
@@ -279,6 +294,10 @@ async fn route(
         return json_resp(StatusCode::OK, json!({"accounts": accounts}));
     }
 
+    if path == "/proxy-nodes" && method == Method::GET {
+        return json_resp(StatusCode::OK, json!({ "nodes": crate::proxy_nodes::list_nodes() }));
+    }
+
     if path == "/accounts" {
         match method {
             Method::GET => return handle_list(&state),
@@ -306,6 +325,73 @@ async fn route(
                     a.routing_prefs_revision=a.routing_prefs_revision.saturating_add(1);
                     let prefs=crate::remote_client::RotationPrefs::from_account(a);
                     return match store.save() {Ok(())=>json_resp(StatusCode::OK,json!(prefs)),Err(e)=>err_resp(e)};
+                }
+                (Method::POST, Some("risk-state")) => {
+                    let bytes = match req.into_body().collect().await {
+                        Ok(body) => body.to_bytes(),
+                        Err(e) => return err_resp(e.to_string()),
+                    };
+                    #[derive(Deserialize)]
+                    struct Patch {
+                        empty_response_streak: u32,
+                        last_empty_response_at: Option<i64>,
+                        routing_override: Option<String>,
+                    }
+                    let patch: Patch = match serde_json::from_slice(&bytes) {
+                        Ok(p) => p,
+                        Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+                    };
+                    let mut store = match state.store.lock() {
+                        Ok(s) => s,
+                        Err(e) => return err_resp(e.to_string()),
+                    };
+                    let Some(a) = store.accounts.get_mut(id) else {
+                        return json_resp(StatusCode::NOT_FOUND, json!({"error": "Account not found"}));
+                    };
+                    if !a.is_chatgpt_oauth() {
+                        return json_resp(StatusCode::BAD_REQUEST, json!({"error": "Not a ChatGPT account"}));
+                    }
+                    a.empty_response_streak = patch.empty_response_streak;
+                    a.last_empty_response_at = patch.last_empty_response_at;
+                    if patch.routing_override.is_some() {
+                        a.routing_override = patch.routing_override;
+                    }
+                    let saved = store.save();
+                    drop(store);
+                    let _ = state.app_handle.emit("accounts-updated", ());
+                    return match saved {
+                        Ok(()) => json_resp(StatusCode::OK, json!({"ok": true})),
+                        Err(e) => err_resp(e),
+                    };
+                }
+                (Method::POST, Some("proxy-node")) => {
+                    let bytes = match req.into_body().collect().await {
+                        Ok(body) => body.to_bytes(),
+                        Err(e) => return err_resp(e.to_string()),
+                    };
+                    #[derive(Deserialize)]
+                    struct Patch {
+                        node: Option<String>,
+                    }
+                    let patch: Patch = match serde_json::from_slice(&bytes) {
+                        Ok(p) => p,
+                        Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+                    };
+                    let mut store = match state.store.lock() {
+                        Ok(s) => s,
+                        Err(e) => return err_resp(e.to_string()),
+                    };
+                    let updated_ids = match store.set_proxy_node_for_account(id, patch.node) {
+                        Ok(ids) => ids,
+                        Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e})),
+                    };
+                    let saved = store.save();
+                    drop(store);
+                    let _ = state.app_handle.emit("accounts-updated", ());
+                    return match saved {
+                        Ok(()) => json_resp(StatusCode::OK, json!({"ok": true, "updated_ids": updated_ids})),
+                        Err(e) => err_resp(e),
+                    };
                 }
                 (Method::GET, Some("token")) => return handle_get_token(&state, id),
                 (Method::GET, Some("antigravity-token")) => {
@@ -396,6 +482,12 @@ fn handle_list_quota(state: &ApiState) -> Response<ResponseBody> {
                 "is_banned": a.is_banned,
                 "is_token_invalid": a.is_token_invalid,
                 "is_logged_out": a.is_logged_out,
+                "workspace_name": a.workspace_name,
+                "workspace_role": a.workspace_role,
+                "empty_response_streak": a.empty_response_streak,
+                "last_empty_response_at": a.last_empty_response_at,
+                "routing_override": a.routing_override,
+                "proxy_node": a.proxy_node,
             })
         })
         .collect();
@@ -896,6 +988,22 @@ async fn handle_upsert(state: &ApiState, req: Request<Incoming>) -> Response<Res
                 if to_write.account_expires_at.is_none() {
                     to_write.account_expires_at = old.account_expires_at.clone();
                 }
+                if to_write.workspace_name.is_none() {
+                    to_write.workspace_name = old.workspace_name.clone();
+                }
+                if to_write.workspace_role.is_none() {
+                    to_write.workspace_role = old.workspace_role.clone();
+                }
+                if to_write.empty_response_streak == 0 && old.empty_response_streak > 0 {
+                    to_write.empty_response_streak = old.empty_response_streak;
+                    to_write.last_empty_response_at = old.last_empty_response_at;
+                }
+                if to_write.routing_override.is_none() {
+                    to_write.routing_override = old.routing_override.clone();
+                }
+                if to_write.proxy_node.is_none() {
+                    to_write.proxy_node = old.proxy_node.clone();
+                }
                 // identity merge 代表旧账号换 id/重新导入；新客户端没有显式配置时，
                 // 保留 Server 上已经启用的开关。普通同-id update 接受客户端开关，
                 // 所以用户仍可以正常关闭。
@@ -1041,6 +1149,8 @@ async fn handle_upsert(state: &ApiState, req: Request<Incoming>) -> Response<Res
     };
 
     if let Some(at) = access_token {
+        let at_for_meta = at.clone();
+        let aid_for_meta = account_id.clone();
         match crate::usage::UsageFetcher::fetch_usage_direct(
             at,
             account_id,
@@ -1050,7 +1160,19 @@ async fn handle_upsert(state: &ApiState, req: Request<Incoming>) -> Response<Res
         )
         .await
         {
-            Ok((usage, _)) => {
+            Ok((usage, new_tokens)) => {
+                let effective_at = new_tokens
+                    .as_ref()
+                    .map(|t| t.access_token.as_str())
+                    .unwrap_or(at_for_meta.as_str());
+                let ws_changed = crate::usage::UsageFetcher::backfill_workspace_meta(
+                    &state.store,
+                    &id,
+                    &usage.plan_type,
+                    effective_at,
+                    aid_for_meta.as_deref(),
+                )
+                .await;
                 let mutated = if let Ok(mut s) = state.store.lock() {
                     if let Some(acc) = s.accounts.get_mut(&id) {
                         acc.cached_quota = Some(crate::account::CachedQuota {
@@ -1081,10 +1203,10 @@ async fn handle_upsert(state: &ApiState, req: Request<Incoming>) -> Response<Res
                         quota_refreshed = true;
                         true
                     } else {
-                        false
+                        ws_changed
                     }
                 } else {
-                    false
+                    ws_changed
                 };
                 if mutated {
                     schedule_save(state.store.clone());
@@ -1252,6 +1374,8 @@ async fn handle_refresh_account(state: &ApiState, id: &str) -> Response<Response
         }
     };
 
+    let at_for_meta = access_token.clone();
+    let aid_for_meta = account_id.clone();
     match crate::usage::UsageFetcher::fetch_usage_direct(
         access_token,
         account_id,
@@ -1261,7 +1385,19 @@ async fn handle_refresh_account(state: &ApiState, id: &str) -> Response<Response
     )
     .await
     {
-        Ok((usage, _)) => {
+        Ok((usage, new_tokens)) => {
+            let effective_at = new_tokens
+                .as_ref()
+                .map(|t| t.access_token.as_str())
+                .unwrap_or(at_for_meta.as_str());
+            let ws_changed = crate::usage::UsageFetcher::backfill_workspace_meta(
+                &state.store,
+                &id,
+                &usage.plan_type,
+                effective_at,
+                aid_for_meta.as_deref(),
+            )
+            .await;
             let mutated = if let Ok(mut s) = state.store.lock() {
                 if let Some(acc) = s.accounts.get_mut(&id) {
                     acc.cached_quota = Some(crate::account::CachedQuota {
@@ -1291,10 +1427,10 @@ async fn handle_refresh_account(state: &ApiState, id: &str) -> Response<Response
                     crate::scheduler::clear_recovered_reused_error(acc);
                     true
                 } else {
-                    false
+                    ws_changed
                 }
             } else {
-                false
+                ws_changed
             };
             if mutated {
                 schedule_save(state.store.clone());

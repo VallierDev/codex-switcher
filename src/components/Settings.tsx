@@ -36,6 +36,13 @@ interface AppSettings {
     proxy_bootstrap_time_cap_ms: number;
     relay_auto_switch_out: boolean;
     relay_auto_switch_in: boolean;
+    account_limit_enabled?: boolean;
+    account_limit_max_concurrent?: number;
+    account_limit_per_minute?: number;
+    account_limit_min_gap_ms?: number;
+    session_spread_enabled?: boolean;
+    ws_overload_resend?: boolean;
+    client_identity_sync?: boolean;
     client_direct_upstream: boolean;
     client_owns_current: boolean;
     skills_auto_pull: boolean;
@@ -93,6 +100,13 @@ export function Settings({ accounts = [], onSetSessionAnchor }: SettingsProps = 
         proxy_bootstrap_time_cap_ms: 8000,
         relay_auto_switch_out: true,
         relay_auto_switch_in: false,
+        account_limit_enabled: false,
+        account_limit_max_concurrent: 3,
+        account_limit_per_minute: 10,
+        account_limit_min_gap_ms: 2000,
+        session_spread_enabled: false,
+        ws_overload_resend: true,
+        client_identity_sync: false,
         client_direct_upstream: false,
         client_owns_current: false,
         skills_auto_pull: false,
@@ -439,6 +453,122 @@ export function Settings({ accounts = [], onSetSessionAnchor }: SettingsProps = 
                             type="checkbox"
                             checked={settings.relay_auto_switch_in ?? false}
                             onChange={e => updateField('relay_auto_switch_in', e.target.checked)}
+                        />
+                        <span className="toggle-slider"></span>
+                    </label>
+                </div>
+
+                <div className="setting-item">
+                    <div className="setting-info">
+                        <span className="setting-label">单号限流</span>
+                        <span className="setting-desc">
+                            同一个号的在途请求数、每分钟新开请求数和相邻两次的最小间隔超出时，在本机排队而不报错（最长 2 分钟，超时照常发送）。用于摊平突发，降低风控概率。
+                        </span>
+                    </div>
+                    <label className="toggle">
+                        <input
+                            type="checkbox"
+                            checked={settings.account_limit_enabled ?? false}
+                            onChange={e => updateField('account_limit_enabled', e.target.checked)}
+                        />
+                        <span className="toggle-slider"></span>
+                    </label>
+                </div>
+
+                {settings.account_limit_enabled && (
+                    <>
+                        <div className="setting-item sub-item">
+                            <div className="setting-info">
+                                <span className="setting-label">单号最大在途</span>
+                                <span className="setting-desc">同一个号同时进行的文字请求上限（默认 3）</span>
+                            </div>
+                            <input
+                                type="number"
+                                className="number-input"
+                                min={1}
+                                max={50}
+                                value={settings.account_limit_max_concurrent ?? 3}
+                                onChange={e => updateField('account_limit_max_concurrent', parseInt(e.target.value) || 3)}
+                            />
+                        </div>
+                        <div className="setting-item sub-item">
+                            <div className="setting-info">
+                                <span className="setting-label">单号每分钟新开</span>
+                                <span className="setting-desc">同一个号 60 秒内最多开始多少个新请求（默认 10）</span>
+                            </div>
+                            <input
+                                type="number"
+                                className="number-input"
+                                min={1}
+                                max={600}
+                                value={settings.account_limit_per_minute ?? 10}
+                                onChange={e => updateField('account_limit_per_minute', parseInt(e.target.value) || 10)}
+                            />
+                        </div>
+                        <div className="setting-item sub-item">
+                            <div className="setting-info">
+                                <span className="setting-label">最小间隔（毫秒）</span>
+                                <span className="setting-desc">同一个号相邻两次开请求至少间隔多久，另加 0–50% 随机抖动（默认 2000）</span>
+                            </div>
+                            <input
+                                type="number"
+                                className="number-input"
+                                min={0}
+                                max={60000}
+                                step={100}
+                                value={settings.account_limit_min_gap_ms ?? 2000}
+                                onChange={e => updateField('account_limit_min_gap_ms', Math.max(0, parseInt(e.target.value) || 0))}
+                            />
+                        </div>
+                    </>
+                )}
+
+                <div className="setting-item">
+                    <div className="setting-info">
+                        <span className="setting-label">新会话分摊到多个号</span>
+                        <span className="setting-desc">
+                            开启后，没有绑定的新会话会分到当前最闲的可自动轮换订阅号，之后同一会话一直粘在这个号上；只在当前号是订阅号时生效。
+                        </span>
+                    </div>
+                    <label className="toggle">
+                        <input
+                            type="checkbox"
+                            checked={settings.session_spread_enabled ?? false}
+                            onChange={e => updateField('session_spread_enabled', e.target.checked)}
+                        />
+                        <span className="toggle-slider"></span>
+                    </label>
+                </div>
+
+                <div className="setting-item">
+                    <div className="setting-info">
+                        <span className="setting-label">过载时代理同号重发</span>
+                        <span className="setting-desc">
+                            上游全局过载且还没有输出时，代理自己在同一个号上重发最多 3 次。旧版 Codex 需要；新版 Codex 会自己重试，开着会让请求量翻倍，建议关闭。
+                        </span>
+                    </div>
+                    <label className="toggle">
+                        <input
+                            type="checkbox"
+                            checked={settings.ws_overload_resend ?? true}
+                            onChange={e => updateField('ws_overload_resend', e.target.checked)}
+                        />
+                        <span className="toggle-slider"></span>
+                    </label>
+                </div>
+
+                <div className="setting-item">
+                    <div className="setting-info">
+                        <span className="setting-label">统一为 Server 的设备指纹</span>
+                        <span className="setting-desc">
+                            出站时把 Codex 的设备号、系统和 CLI 版本统一成 Server 那台机器的实际值，让多台机器的调用看起来是同一台设备。Server 读本机；client / solo 每 10 分钟从 Server 同步。
+                        </span>
+                    </div>
+                    <label className="toggle">
+                        <input
+                            type="checkbox"
+                            checked={settings.client_identity_sync ?? false}
+                            onChange={e => updateField('client_identity_sync', e.target.checked)}
                         />
                         <span className="toggle-slider"></span>
                     </label>

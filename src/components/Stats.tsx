@@ -5,6 +5,7 @@ import {
     XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend
 } from 'recharts';
 import { formatPlanLabel } from '../utils/planLabel';
+import { ConcurrencyPanel } from './ConcurrencyPanel';
 import './Stats.css';
 
 interface TokenHistoryEntry {
@@ -266,6 +267,8 @@ export function Stats() {
                     <div className="stat-card-label">使用账号数</div>
                 </div>
             </div>
+
+            <ConcurrencyPanel />
 
             <div className="stats-section turn-state-section">
                 <h3>Turn-State 被动观测</h3>

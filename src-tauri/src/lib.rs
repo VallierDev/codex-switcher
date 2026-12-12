@@ -32,6 +32,9 @@ mod bulk_import;
 pub mod chat_inbound;
 mod codex_sessions;
 mod codex_ua;
+mod concurrency;
+mod account_limit;
+mod client_identity;
 mod deep_link;
 mod i18n;
 mod ide_control;
@@ -40,6 +43,7 @@ pub mod mailbox;
 pub mod oauth;
 mod oauth_server;
 pub mod otp_login;
+pub mod proxy_nodes;
 mod provider_quirks;
 mod priority_sync;
 mod proxy;
@@ -234,6 +238,98 @@ async fn get_image_quotas(state: State<'_, AppState>) -> Result<serde_json::Valu
 #[tauri::command]
 async fn get_image_history(state: State<'_, AppState>, days: u32, account_id: Option<String>) -> Result<image_history::Report, String> {
     proxy::image_history_for_ui(&state.store, days, account_id.as_deref()).await
+}
+
+#[tauri::command]
+async fn list_proxy_nodes(state: State<'_, AppState>) -> Result<Vec<proxy_nodes::ProxyNodeInfo>, String> {
+    let mut local = proxy_nodes::list_nodes();
+    if !local.is_empty() {
+        return Ok(local);
+    }
+    let config = {
+        let s = state.store.lock().map_err(|e| e.to_string())?;
+        (
+            s.settings.remote_mode.clone(),
+            s.settings.remote_server_url.clone(),
+            s.settings.remote_server_url_fallback.clone(),
+            s.settings.remote_shared_secret.clone(),
+        )
+    };
+    if config.0 == "client" && !config.3.is_empty() {
+        if let Ok(base) = remote_client::resolve_base_url(&config.1, &config.2).await {
+            if let Ok(remote_nodes) = remote_client::fetch_proxy_nodes(&base, &config.3).await {
+                local = remote_nodes;
+            }
+        }
+    }
+    Ok(local)
+}
+
+#[tauri::command]
+async fn set_account_proxy_node(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    node: Option<String>,
+) -> Result<Vec<String>, String> {
+    let normalized = node.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let (updated_ids, config) = {
+        let mut s = state.store.lock().map_err(|e| e.to_string())?;
+        let updated_ids = s.set_proxy_node_for_account(&id, normalized.clone())?;
+        s.save()?;
+        let cfg = (
+            s.settings.remote_mode.clone(),
+            s.settings.remote_server_url.clone(),
+            s.settings.remote_server_url_fallback.clone(),
+            s.settings.remote_shared_secret.clone(),
+        );
+        (updated_ids, cfg)
+    };
+    let _ = app.emit("accounts-updated", ());
+    if config.0 == "client" && !config.3.is_empty() {
+        let base = remote_client::resolve_base_url(&config.1, &config.2).await?;
+        remote_client::set_proxy_node(&base, &config.3, &id, normalized.as_deref()).await?;
+    }
+    Ok(updated_ids)
+}
+
+#[tauri::command]
+async fn sync_accounts_proxy_from_cpm(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let (updated, applied, config) = {
+        let mut s = state.store.lock().map_err(|e| e.to_string())?;
+        let (updated, applied) = s.sync_proxy_nodes_from_cpm(true);
+        if updated > 0 {
+            s.save()?;
+        }
+        let cfg = (
+            s.settings.remote_mode.clone(),
+            s.settings.remote_server_url.clone(),
+            s.settings.remote_server_url_fallback.clone(),
+            s.settings.remote_shared_secret.clone(),
+        );
+        (updated, applied, cfg)
+    };
+    if updated > 0 {
+        let _ = app.emit("accounts-updated", ());
+    }
+    if config.0 == "client" && !config.3.is_empty() && !applied.is_empty() {
+        if let Ok(base) = remote_client::resolve_base_url(&config.1, &config.2).await {
+            let mut seen_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (aid, node) in &applied {
+                // Push once per unique account id (server links same-email automatically)
+                if seen_nodes.insert(format!("{aid}:{node}")) {
+                    let _ = remote_client::set_proxy_node(&base, &config.3, aid, Some(node.as_str())).await;
+                }
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "updated": updated,
+        "matched": applied.len(),
+    }))
 }
 
 #[tauri::command]
@@ -2195,6 +2291,8 @@ fn switch_to_ready_plus_if_needed(
             .filter(|a| Some(&a.id) != current_id.as_ref())
             .filter(|a| !a.is_banned && !a.is_token_invalid && !a.is_logged_out)
             .filter(|a| a.is_openai_account())
+            // 关掉文字自动轮换的号（老板手动让它休息）不能被 PlusWatch 拉回来。
+            .filter(|a| a.text_auto_switch_enabled)
             .filter(|a| {
                 a.cached_quota.as_ref().is_some_and(|q| {
                     q.plan_type.trim().eq_ignore_ascii_case("plus")
@@ -2595,10 +2693,148 @@ fn start_antigravity_catalog_refresh(
     })
 }
 
+/// 把 Server `/quotas` 返回的轻量路由与状态字段（`proxy_node`、`rotation`、
+/// `empty_response_streak`、`workspace_*`、账号封禁/登出标记等）同步到本地 store。
+/// 返回发生实际变更的账号数；返回 0 时调用方可跳过落盘和 UI 刷新。
+fn apply_remote_routing_entries(
+    store: &mut AccountStore,
+    entries: &[crate::remote_client::RemoteQuotaEntry],
+) -> usize {
+    let mut changed = 0usize;
+    for e in entries {
+        let Some(acc) = store.accounts.get_mut(&e.id) else {
+            continue;
+        };
+        let mut dirty = false;
+        if let Some(prefs) = e.rotation.as_ref() {
+            let prev = (
+                acc.text_auto_switch_enabled,
+                acc.image_auto_switch_enabled,
+                acc.routing_prefs_revision,
+            );
+            prefs.apply(acc);
+            if (
+                acc.text_auto_switch_enabled,
+                acc.image_auto_switch_enabled,
+                acc.routing_prefs_revision,
+            ) != prev
+            {
+                dirty = true;
+            }
+        }
+        if let Some(priming) = e.window_priming.as_ref() {
+            if acc.window_priming != *priming {
+                acc.window_priming = priming.clone();
+                dirty = true;
+            }
+        }
+        if e.workspace_name.is_some() && acc.workspace_name != e.workspace_name {
+            acc.workspace_name = e.workspace_name.clone();
+            dirty = true;
+        }
+        if e.workspace_role.is_some() && acc.workspace_role != e.workspace_role {
+            acc.workspace_role = e.workspace_role.clone();
+            dirty = true;
+        }
+        if !acc.is_relay() {
+            if acc.empty_response_streak != e.empty_response_streak {
+                acc.empty_response_streak = e.empty_response_streak;
+                dirty = true;
+            }
+            if acc.last_empty_response_at != e.last_empty_response_at {
+                acc.last_empty_response_at = e.last_empty_response_at;
+                dirty = true;
+            }
+            if e.routing_override.is_some() && acc.routing_override != e.routing_override {
+                acc.routing_override = e.routing_override.clone();
+                dirty = true;
+            }
+            if acc.proxy_node != e.proxy_node {
+                acc.proxy_node = e.proxy_node.clone();
+                dirty = true;
+            }
+            if acc.is_banned != e.is_banned {
+                acc.is_banned = e.is_banned;
+                dirty = true;
+            }
+            if acc.is_token_invalid != e.is_token_invalid {
+                acc.is_token_invalid = e.is_token_invalid;
+                dirty = true;
+            }
+            if acc.is_logged_out != e.is_logged_out {
+                acc.is_logged_out = e.is_logged_out;
+                dirty = true;
+            }
+        }
+        if dirty {
+            changed += 1;
+        }
+    }
+    changed
+}
+
+static CLIENT_ROUTING_SYNC_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// client / solo 模式下每 20 秒向 Server 拉一次内存态 `/quotas`（不触发上游 OpenAI 请求），
+/// 让 Server 端修改的 `proxy_node`、常规/生图切号、风控计数等在 20 秒内自动同步到本机与前端。
+fn spawn_client_routing_sync(
+    store: std::sync::Arc<std::sync::Mutex<AccountStore>>,
+    app_handle: tauri::AppHandle,
+) {
+    if CLIENT_ROUTING_SYNC_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        // 启动 5 秒后先做一次快速对齐，之后固定 20 秒一轮
+        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+        loop {
+            let (remote_mode, primary, fallback, secret) = {
+                match store.lock() {
+                    Ok(s) => (
+                        s.settings.remote_mode.clone(),
+                        s.settings.remote_server_url.clone(),
+                        s.settings.remote_server_url_fallback.clone(),
+                        s.settings.remote_shared_secret.clone(),
+                    ),
+                    Err(_) => (String::new(), String::new(), String::new(), String::new()),
+                }
+            };
+            if matches!(remote_mode.as_str(), "client" | "solo") && !secret.is_empty() {
+                if let Ok(base) = crate::remote_client::resolve_base_url(&primary, &fallback).await
+                {
+                    if let Ok(entries) =
+                        crate::remote_client::fetch_all_quota(&base, &secret).await
+                    {
+                        let changed = if let Ok(mut s) = store.lock() {
+                            let n = apply_remote_routing_entries(&mut s, &entries);
+                            if n > 0 {
+                                let _ = s.save();
+                            }
+                            n
+                        } else {
+                            0
+                        };
+                        if changed > 0 {
+                            println!(
+                                "[RoutingSync] 从 Server 自动同步 {} 个账号的节点/路由状态",
+                                changed
+                            );
+                            let _ = app_handle.emit("accounts-updated", ());
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(tokio::time::Duration::from_secs(20)).await;
+        }
+    });
+}
+
 pub fn start_quota_refresh(
     store: std::sync::Arc<std::sync::Mutex<AccountStore>>,
     app_handle: tauri::AppHandle,
 ) -> tauri::async_runtime::JoinHandle<()> {
+    spawn_client_routing_sync(store.clone(), app_handle.clone());
     tauri::async_runtime::spawn(async move {
         println!("[QuotaRefresh] 定时额度刷新已启动");
 
@@ -2757,7 +2993,19 @@ pub fn start_quota_refresh(
                                                 if let Some(priming) = e.window_priming.clone() {
                                                     acc.window_priming = priming;
                                                 }
+                                                if e.workspace_name.is_some() {
+                                                    acc.workspace_name = e.workspace_name.clone();
+                                                }
+                                                if e.workspace_role.is_some() {
+                                                    acc.workspace_role = e.workspace_role.clone();
+                                                }
                                                 if !acc.is_relay() {
+                                                    acc.empty_response_streak = e.empty_response_streak;
+                                                    acc.last_empty_response_at = e.last_empty_response_at;
+                                                    if e.routing_override.is_some() {
+                                                        acc.routing_override = e.routing_override.clone();
+                                                    }
+                                                    acc.proxy_node = e.proxy_node.clone();
                                                     acc.is_banned = e.is_banned;
                                                     acc.is_token_invalid = e.is_token_invalid;
                                                     acc.is_logged_out = e.is_logged_out;
@@ -3394,6 +3642,15 @@ pub fn score_candidate_accounts(store: &AccountStore) -> Vec<(String, String, f6
     rank_candidate_accounts(store, false)
 }
 
+/// 席位分摊候选：可自动轮换的订阅号（含 current），不含 Relay。
+pub fn spread_candidate_accounts(store: &AccountStore) -> Vec<String> {
+    rank_candidate_accounts(store, true)
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .filter(|id| store.accounts.get(id).is_some_and(|a| a.is_chatgpt_oauth()))
+        .collect()
+}
+
 fn rank_candidate_accounts(store: &AccountStore, include_current: bool) -> Vec<(String, String, f64)> {
     let current_id = store.current.as_deref().unwrap_or("");
     let allow_free = store.settings.allow_auto_switch_to_free;
@@ -3727,6 +3984,8 @@ async fn get_quota_internal(state: &AppState, id: String) -> Result<UsageDisplay
     };
 
     // client/solo 模式禁止 fetch_usage_direct 内部本地 rt 刷新（usage.rs:102）
+    let token_for_meta = access_token.clone();
+    let aid_for_meta = account_id.clone();
     let result = UsageFetcher::fetch_usage_direct(
         access_token,
         account_id,
@@ -3779,6 +4038,10 @@ async fn get_quota_internal(state: &AppState, id: String) -> Result<UsageDisplay
     let (display, new_tokens) = result?;
 
     // 如果产生了新 Token，保存
+    let effective_token = new_tokens
+        .as_ref()
+        .map(|r| r.access_token.clone())
+        .unwrap_or(token_for_meta);
     if let Some(res) = new_tokens {
         let mut store = state.store.lock().map_err(|e| e.to_string())?;
         if let Some(account) = store.accounts.get_mut(&id) {
@@ -3795,9 +4058,55 @@ async fn get_quota_internal(state: &AppState, id: String) -> Result<UsageDisplay
         }
     }
 
+    // Team / Business 工作区账号：尚未缓存 workspace_name / workspace_role 时按需补拉一次
+    let need_ws_meta = {
+        let plan = display.plan_type.to_lowercase();
+        let is_workspace_plan =
+            !plan.is_empty() && !matches!(plan.as_str(), "free" | "plus" | "pro" | "go" | "prolite");
+        if is_workspace_plan && aid_for_meta.is_some() {
+            state
+                .store
+                .lock()
+                .ok()
+                .and_then(|s| s.accounts.get(&id).map(|a| a.workspace_name.is_none() || a.workspace_role.is_none()))
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    };
+    let fetched_ws_meta = if need_ws_meta {
+        if let Some(ref ws_id) = aid_for_meta {
+            UsageFetcher::fetch_workspace_meta(&effective_token, ws_id).await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // 更新缓存
     {
         let mut store = state.store.lock().map_err(|e| e.to_string())?;
+        if let Some((ref ws_name, ref ws_role)) = fetched_ws_meta {
+            if let Some(account) = store.accounts.get_mut(&id) {
+                if ws_name.is_some() {
+                    account.workspace_name = ws_name.clone();
+                }
+                if ws_role.is_some() {
+                    account.workspace_role = ws_role.clone();
+                }
+            }
+            // 同一个 Team 工作区的其他席位同步补齐名称（即使它们已登出也能立刻显示 Team 名）
+            if let (Some(ws_id), Some(name)) = (aid_for_meta.as_deref(), ws_name.as_deref()) {
+                for other in store.accounts.values_mut() {
+                    if other.workspace_name.is_none()
+                        && AccountStore::extract_account_id(&other.auth_json).as_deref() == Some(ws_id)
+                    {
+                        other.workspace_name = Some(name.to_string());
+                    }
+                }
+            }
+        }
         if let Some(account) = store.accounts.get_mut(&id) {
             account.cached_quota = Some(usage_to_cached(&display));
             // quota 拉到了 = token 没过期，清掉历史 stale 失效标记
@@ -6212,6 +6521,21 @@ async fn remote_delete_account_cmd(state: State<'_, AppState>, id: String) -> Re
     remote_client::delete_account(&url, &secret, &id).await
 }
 
+/// 并发统计：`target = "server"` 时拉 Server（client 模式），否则读本机代理。
+#[tauri::command]
+async fn get_concurrency_stats(state: State<'_, AppState>, target: Option<String>) -> Result<serde_json::Value, String> {
+    if target.as_deref() == Some("server") {
+        let (url, secret) = client_settings_snapshot(&state).await?;
+        return remote_client::fetch_concurrency(&url, &secret).await;
+    }
+    let names = state
+        .store
+        .lock()
+        .map(|store| store.accounts.values().map(|a| (a.id.clone(), a.name.clone())).collect())
+        .unwrap_or_default();
+    Ok(concurrency::snapshot(&names))
+}
+
 #[tauri::command]
 async fn remote_fetch_token(
     state: State<'_, AppState>,
@@ -6232,7 +6556,11 @@ async fn remote_refresh_account_quota(
     let (url, secret) = client_settings_snapshot(&state).await?;
     match remote_client::refresh_account_quota(&url, &secret, &id).await {
         Ok(usage) => {
+            let remote_entries = remote_client::fetch_all_quota(&url, &secret).await.ok();
             if let Ok(mut store) = state.store.lock() {
+                if let Some(entries) = remote_entries {
+                    apply_remote_routing_entries(&mut store, &entries);
+                }
                 if let Some(acc) = store.accounts.get_mut(&id) {
                     acc.cached_quota = Some(usage_to_cached(&usage));
                     acc.is_banned = false;
@@ -6728,6 +7056,9 @@ pub fn run() {
                 }
             }
 
+            // 统一客户端指纹：Server 读本机 codex 身份，client / solo 定时从 Server 同步
+            client_identity::start_refresher(state.store.clone());
+
             // solo 模式心跳循环（向 Server 声明"本机接管保活"）
             if remote_mode == "solo" {
                 let handle =
@@ -6773,6 +7104,9 @@ pub fn run() {
             get_accounts,
             get_image_quotas,
             get_image_history,
+            list_proxy_nodes,
+            set_account_proxy_node,
+            sync_accounts_proxy_from_cpm,
             set_account_rotation,
             i18n::set_app_locale,
             i18n::get_system_locale,
@@ -6879,6 +7213,7 @@ pub fn run() {
             remote_pull_all_tokens,
             remote_delete_account_cmd,
             remote_fetch_token,
+            get_concurrency_stats,
             remote_refresh_account_quota,
             remote_sync_skills,
             remote_pull_skills,
@@ -6966,6 +7301,12 @@ mod tests {
             text_auto_switch_enabled: true,
             image_auto_switch_enabled: true,
             routing_prefs_revision: 0,
+            workspace_name: None,
+            workspace_role: None,
+            empty_response_streak: 0,
+            last_empty_response_at: None,
+            routing_override: None,
+            proxy_node: None,
         }
     }
 
@@ -7428,6 +7769,41 @@ mod tests {
         let newer=remote_client::RotationPrefs {text:false,image:true,revision:2};newer.apply(&mut account);
         remote_client::RotationPrefs {text:true,image:false,revision:1}.apply(&mut account);
         assert!(!account.text_auto_switch_enabled && account.image_auto_switch_enabled);
+    }
+
+    #[test]
+    fn apply_remote_routing_entries_syncs_proxy_node_rotation_and_is_idempotent() {
+        let mut store = anchor_priority_fixture();
+        let entry = remote_client::RemoteQuotaEntry {
+            id: "worker".into(),
+            rotation: Some(remote_client::RotationPrefs {
+                text: false,
+                image: true,
+                revision: 3,
+            }),
+            cached_quota: None,
+            workspace_name: Some("MyTeam".into()),
+            workspace_role: None,
+            empty_response_streak: 0,
+            last_empty_response_at: None,
+            routing_override: None,
+            proxy_node: Some("CR-韩国-A".into()),
+            antigravity_model_quotas: None,
+            window_priming: None,
+            is_banned: false,
+            is_token_invalid: false,
+            is_logged_out: false,
+        };
+        store.accounts.get_mut("worker").unwrap().empty_response_streak = 3;
+        assert_eq!(apply_remote_routing_entries(&mut store, &[entry.clone()]), 1);
+        let worker = &store.accounts["worker"];
+        assert_eq!(worker.proxy_node.as_deref(), Some("CR-韩国-A"));
+        assert!(!worker.text_auto_switch_enabled);
+        assert!(worker.image_auto_switch_enabled);
+        assert_eq!(worker.empty_response_streak, 0);
+        assert_eq!(worker.workspace_name.as_deref(), Some("MyTeam"));
+        // 第二次应用相同快照应返回 0，避免无意义落盘和前端重绘
+        assert_eq!(apply_remote_routing_entries(&mut store, &[entry]), 0);
     }
 
     #[test]

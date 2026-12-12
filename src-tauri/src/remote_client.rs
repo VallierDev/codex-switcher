@@ -344,6 +344,18 @@ pub struct RemoteQuotaEntry {
     #[serde(default)]
     pub cached_quota: Option<crate::account::CachedQuota>,
     #[serde(default)]
+    pub workspace_name: Option<String>,
+    #[serde(default)]
+    pub workspace_role: Option<String>,
+    #[serde(default)]
+    pub empty_response_streak: u32,
+    #[serde(default)]
+    pub last_empty_response_at: Option<i64>,
+    #[serde(default)]
+    pub routing_override: Option<String>,
+    #[serde(default)]
+    pub proxy_node: Option<String>,
+    #[serde(default)]
     pub antigravity_model_quotas: Option<Value>,
     #[serde(default)]
     pub window_priming: Option<crate::account::WindowPrimingState>,
@@ -739,6 +751,22 @@ pub async fn set_priority(base_url: &str, secret: &str, request: &crate::priorit
         .json().await.map_err(|_| "Server does not support shared priority; update Server first".into())
 }
 
+pub async fn fetch_identity(base_url: &str, secret: &str) -> Result<crate::client_identity::Identity, String> {
+    let url = format!("{}/identity", trim_url(base_url));
+    let resp = client()?
+        .get(&url)
+        .header(AUTH_HEADER, secret)
+        .send()
+        .await
+        .map_err(|e| format!("GET /identity 失败: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Server 返回 {}", resp.status()));
+    }
+    resp.json::<crate::client_identity::Identity>()
+        .await
+        .map_err(|e| format!("解析 /identity 响应失败: {}", e))
+}
+
 pub async fn get_current(base_url: &str, secret: &str) -> Result<RemoteCurrent, String> {
     let url = format!("{}/current", trim_url(base_url));
     let resp = client()?
@@ -996,6 +1024,89 @@ pub async fn report_session_anchor(base_url: &str, secret: &str, id: &str, activ
         .error_for_status()
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub async fn report_risk_state(
+    base_url: &str,
+    secret: &str,
+    id: &str,
+    empty_response_streak: u32,
+    last_empty_response_at: Option<i64>,
+    routing_override: Option<&str>,
+) -> Result<(), String> {
+    client()?
+        .post(format!("{}/accounts/{}/risk-state", trim_url(base_url), id))
+        .header(AUTH_HEADER, secret)
+        .json(&serde_json::json!({
+            "empty_response_streak": empty_response_streak,
+            "last_empty_response_at": last_empty_response_at,
+            "routing_override": routing_override,
+        }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub async fn fetch_proxy_nodes(
+    base_url: &str,
+    secret: &str,
+) -> Result<Vec<crate::proxy_nodes::ProxyNodeInfo>, String> {
+    #[derive(Deserialize)]
+    struct Resp {
+        #[serde(default)]
+        nodes: Vec<crate::proxy_nodes::ProxyNodeInfo>,
+    }
+    let resp = client()?
+        .get(format!("{}/proxy-nodes", trim_url(base_url)))
+        .header(AUTH_HEADER, secret)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    let parsed: Resp = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(parsed.nodes)
+}
+
+pub async fn set_proxy_node(
+    base_url: &str,
+    secret: &str,
+    id: &str,
+    node: Option<&str>,
+) -> Result<(), String> {
+    client()?
+        .post(format!("{}/accounts/{}/proxy-node", trim_url(base_url), id))
+        .header(AUTH_HEADER, secret)
+        .json(&serde_json::json!({ "node": node }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Server 的并发统计快照（`/concurrency`）。
+pub async fn fetch_concurrency(base_url: &str, secret: &str) -> Result<serde_json::Value, String> {
+    let url = format!("{}/concurrency", trim_url(base_url));
+    let resp = client()?
+        .get(&url)
+        .header(AUTH_HEADER, secret)
+        .send()
+        .await
+        .map_err(|e| format!("GET concurrency 失败: {}", e))?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("共享密钥不正确".to_string());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Server 返回 {}", resp.status()));
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|e| format!("解析并发统计失败: {}", e))
 }
 
 pub async fn fetch_token(base_url: &str, secret: &str, id: &str) -> Result<RemoteToken, String> {

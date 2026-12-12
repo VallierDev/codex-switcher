@@ -235,6 +235,21 @@ interface AccountListProps {
     usageLoading?: boolean;
 }
 
+/** Team / Business 等工作区账号的 workspace id（auth.json 的 tokens.account_id）；个人套餐返回 null。 */
+function teamWorkspace(authJson: unknown, planType?: string | null): string | null {
+    const plan = (planType ?? '').toLowerCase();
+    if (!plan || ['free', 'plus', 'pro', 'go', 'prolite'].includes(plan)) return null;
+    const id = (authJson as { tokens?: { account_id?: unknown } } | null)?.tokens?.account_id;
+    return typeof id === 'string' && id.trim() ? id.trim() : null;
+}
+
+/** 同一个 workspace 固定同一种颜色，方便一眼看出哪些号是一组。 */
+function workspaceHue(id: string): number {
+    let h = 0;
+    for (const c of id) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+    return h % 360;
+}
+
 export function AccountList({
     accounts,
     currentId,
@@ -251,6 +266,45 @@ export function AccountList({
 }: AccountListProps) {
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
     const [rotationBusy, setRotationBusy] = useState<Set<string>>(new Set());
+    const [proxyNodes, setProxyNodes] = useState<{ name: string; port: number; group: string }[]>([]);
+    const [proxyBusy, setProxyBusy] = useState<Set<string>>(new Set());
+    const [syncingCpm, setSyncingCpm] = useState(false);
+    useEffect(() => {
+        let alive = true;
+        invoke<{ name: string; port: number; group: string }[]>('list_proxy_nodes')
+            .then(list => { if (alive) setProxyNodes(list || []); })
+            .catch(() => {});
+        return () => { alive = false; };
+    }, []);
+    const setProxyNode = async (id: string, node: string | null) => {
+        setProxyBusy(prev => new Set(prev).add(id));
+        try {
+            await invoke<string[]>('set_account_proxy_node', { id, node });
+            await onRefreshComplete?.();
+        } catch (error) {
+            setPushToast({ type: 'error', text: String(error) });
+            setTimeout(() => setPushToast(null), 5000);
+        } finally {
+            setProxyBusy(prev => { const next = new Set(prev); next.delete(id); return next; });
+        }
+    };
+    const handleSyncCpmProxies = async () => {
+        setSyncingCpm(true);
+        try {
+            const res = await invoke<{ updated: number; matched: number }>('sync_accounts_proxy_from_cpm');
+            setPushToast({
+                type: 'success',
+                text: `CPM 节点对齐完成：更新 ${res.updated} 个账号（共匹配 ${res.matched} 个，其余走默认 Clash Verge）`,
+            });
+            setTimeout(() => setPushToast(null), 5000);
+            await onRefreshComplete?.();
+        } catch (error) {
+            setPushToast({ type: 'error', text: String(error) });
+            setTimeout(() => setPushToast(null), 5000);
+        } finally {
+            setSyncingCpm(false);
+        }
+    };
     const setRotation = async (id: string, pool: 'text' | 'image', enabled: boolean) => {
         setRotationBusy(prev => new Set(prev).add(id));
         try {
@@ -1044,6 +1098,15 @@ export function AccountList({
                             <Gauge className={usageLoading ? 'spinning' : ''} size={16} />
                         </button>
                     )}
+                    <button
+                        className="btn-refresh"
+                        style={{ width: 'auto', padding: '0 10px', fontSize: 12, gap: 4 }}
+                        title="按 Chrome Profile Manager 邮箱对齐出口节点，未命中的保持默认 Clash Verge ChatGPT 节点"
+                        disabled={syncingCpm}
+                        onClick={() => void handleSyncCpmProxies()}
+                    >
+                        {syncingCpm ? '对齐中...' : '🌐 对齐 CPM'}
+                    </button>
                     <button className="btn-refresh" title="刷新当前列表额度" aria-label="刷新当前列表额度" disabled={isRefreshingAll} onClick={() => {
                         // 之前是 Promise.all 一把梭 — N 个账号同时打 OpenAI usage，
                         // 一旦边缘节流单个账号要 10s+，整批的尾延迟会跟着慢账号走。
@@ -1179,8 +1242,78 @@ export function AccountList({
                                             >📱 手机锚</span>
                                         )}
                                         {isBanned ? <span className="badge banned" title="该账号已被 OpenAI 封禁">封号</span> : isLoggedOut ? <span className="badge logged-out" title="登录已失效，可能是 refresh_token 过期、被撤销或会话在其他设备结束">需重新登录</span> : isInvalid && <span className="badge expired" title="该账号 Token 已过期或失效">过期</span>}
+                                        {kind === 'chatgpt_oauth' && (acc.empty_response_streak ?? 0) >= 1 && (() => {
+                                            const streak = acc.empty_response_streak ?? 0;
+                                            const at = acc.last_empty_response_at
+                                                ? new Date(acc.last_empty_response_at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                                                : '';
+                                            const isHighRisk = streak >= 2;
+                                            return (
+                                                <span
+                                                    className="badge"
+                                                    style={{
+                                                        background: isHighRisk ? 'rgba(239, 68, 68, 0.22)' : 'rgba(245, 158, 11, 0.22)',
+                                                        color: isHighRisk ? '#fca5a5' : '#fcd34d',
+                                                        border: isHighRisk ? '1px solid rgba(239, 68, 68, 0.55)' : '1px solid rgba(245, 158, 11, 0.55)',
+                                                        fontWeight: 600,
+                                                        textTransform: 'none',
+                                                    }}
+                                                    title={`被动监测到连续 ${streak} 次空响应（HTTP 200 但 0 输出）${at ? `，最近于 ${at}` : ''}；连续 2 次会自动关闭常规切号，收到正常回复后自动清除`}
+                                                >{streak > 1 ? `🚫 疑似风控（空响应 ×${streak}）` : '🚫 疑似风控（空响应）'}</span>
+                                            );
+                                        })()}
+                                        {kind === 'chatgpt_oauth' && acc.routing_override && (
+                                            <span
+                                                className="badge"
+                                                style={{
+                                                    background: 'rgba(59, 130, 246, 0.2)',
+                                                    color: '#93c5fd',
+                                                    border: '1px solid rgba(59, 130, 246, 0.5)',
+                                                    textTransform: 'none',
+                                                }}
+                                                title={`已对该号自动附加路由覆盖头 x-openai-account-routing-override: ${acc.routing_override} 以绕过受限节点`}
+                                            >🛡️ {acc.routing_override} 救援</span>
+                                        )}
+                                        {kind === 'chatgpt_oauth' && acc.proxy_node && (
+                                            <span
+                                                className="badge"
+                                                style={{
+                                                    background: 'rgba(16, 185, 129, 0.16)',
+                                                    color: '#6ee7b7',
+                                                    border: '1px solid rgba(16, 185, 129, 0.42)',
+                                                    textTransform: 'none',
+                                                }}
+                                                title={`独立出口节点：${acc.proxy_node}（同邮箱账号共用此节点）`}
+                                            >🌐 {acc.proxy_node}</span>
+                                        )}
                                         {expiry.badge && <span className={`badge account-expiry ${expiry.tone}`} title={expiry.title}>📅 {expiry.badge}</span>}
                                         {usage?.plan_type && <span className="badge plan">{formatPlanLabel(usage.plan_type)}</span>}
+                                        {kind === 'chatgpt_oauth' && (() => {
+                                            const ws = teamWorkspace(acc.auth_json, usage?.plan_type ?? acc.cached_quota?.plan_type);
+                                            if (!ws) return null;
+                                            const wsName = acc.workspace_name
+                                                ?? accounts.find(other => teamWorkspace(other.auth_json, other.cached_quota?.plan_type) === ws && other.workspace_name)?.workspace_name
+                                                ?? null;
+                                            const roleLabel = acc.workspace_role === 'account-owner'
+                                                ? '组长'
+                                                : acc.workspace_role === 'account-admin'
+                                                    ? '管理员'
+                                                    : acc.workspace_role === 'standard-user'
+                                                        ? '组员'
+                                                        : null;
+                                            const hue = workspaceHue(ws);
+                                            const display = wsName ?? `WS ${ws.slice(0, 8)}`;
+                                            return (
+                                                <span
+                                                    className="badge workspace"
+                                                    style={{ background: `hsl(${hue} 65% 90%)`, color: `hsl(${hue} 60% 28%)`, borderColor: `hsl(${hue} 50% 70%)`, textTransform: 'none' }}
+                                                    title={wsName
+                                                        ? `Team 工作区：${wsName}${roleLabel ? `（${roleLabel}）` : ''}｜ID: ${ws}`
+                                                        : `Team 工作区 ID: ${ws}（刷新任意一个同组号配额即可自动显示 Team 名称）`}
+                                                    data-workspace={ws}
+                                                ><span translate="no">{display}</span>{acc.workspace_role === 'account-owner' ? ' · 组长' : ''}</span>
+                                            );
+                                        })()}
                                         {kind === 'chatgpt_oauth' && usage?.reset_credits == null && (
                                             <button type="button" className="badge reset-credits clickable"
                                                 title="上游未返回重置次数，不代表次数已清空。点击查询银行明细。"
@@ -1207,6 +1340,49 @@ export function AccountList({
                                             disabled={rotationBusy.has(acc.id)} onChange={e => void setRotation(acc.id, 'text', e.target.checked)} />常规切号</label>
                                         <label><input type="checkbox" checked={acc.image_auto_switch_enabled !== false}
                                             disabled={rotationBusy.has(acc.id)} onChange={e => void setRotation(acc.id, 'image', e.target.checked)} />生图切号</label>
+                                        {proxyNodes.length > 0 && (() => {
+                                            const annualNodes = proxyNodes.filter(n => n.group === 'annual250');
+                                            const otherNodes = proxyNodes.filter(n => n.group !== 'annual250');
+                                            const missingBound = !!acc.proxy_node && !proxyNodes.some(n => n.name === acc.proxy_node);
+                                            return (
+                                                <select
+                                                    aria-label="出口节点"
+                                                    title="账号独立出口代理节点：修改后同邮箱下所有账号自动同步；留空默认走当前 Clash Verge ChatGPT 节点"
+                                                    value={acc.proxy_node || ''}
+                                                    disabled={proxyBusy.has(acc.id)}
+                                                    onChange={e => void setProxyNode(acc.id, e.target.value || null)}
+                                                    style={{
+                                                        maxWidth: 165,
+                                                        height: 22,
+                                                        fontSize: 11,
+                                                        padding: '0 6px',
+                                                        borderRadius: 4,
+                                                        background: 'var(--bg-secondary, rgba(255,255,255,0.06))',
+                                                        color: 'var(--text-primary, inherit)',
+                                                        border: '1px solid var(--border-color, rgba(255,255,255,0.14))',
+                                                    }}
+                                                >
+                                                    <option value="">默认（Clash Verge · ChatGPT）</option>
+                                                    {annualNodes.length > 0 && (
+                                                        <optgroup label="250 年费节点">
+                                                            {annualNodes.map(n => (
+                                                                <option key={n.name} value={n.name}>{n.name} · :{n.port}</option>
+                                                            ))}
+                                                        </optgroup>
+                                                    )}
+                                                    {otherNodes.length > 0 && (
+                                                        <optgroup label="CPM / 节点表">
+                                                            {otherNodes.map(n => (
+                                                                <option key={n.name} value={n.name}>{n.name} · :{n.port}</option>
+                                                            ))}
+                                                        </optgroup>
+                                                    )}
+                                                    {missingBound && (
+                                                        <option value={acc.proxy_node!}>{acc.proxy_node}（未在节点表）</option>
+                                                    )}
+                                                </select>
+                                            );
+                                        })()}
                                     </div>}
                                     {effectiveKind(acc) === 'relay' ? (
                                         <>{<RelayQuotaItem account={acc} cache={relayUsageMap[acc.id]} />} {/28100/.test(acc.relay_base_url || '') && <AgyRelayModelQuotas cache={relayUsageMap[acc.id]} models={relayCurrent.models} />}</>

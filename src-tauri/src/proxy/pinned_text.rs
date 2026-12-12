@@ -363,7 +363,7 @@ pub(super) async fn handle(
                 prefix,
                 rest,
                 Some(state.tracker.clone()),
-                None,
+                Some(make_pinned_affinity_ctx(state, id)),
                 None,
             ),
             SseBootstrap::RateLimitInStream => {
@@ -395,7 +395,12 @@ pub(super) async fn handle(
             }
         }
     } else {
-        build_stream_response(response, Some(state.tracker.clone()), None, None)
+        build_stream_response(
+            response,
+            Some(state.tracker.clone()),
+            Some(make_pinned_affinity_ctx(state, id)),
+            None,
+        )
     };
     result
         .headers_mut()

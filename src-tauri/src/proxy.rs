@@ -41,6 +41,31 @@ mod image_proxy;
 mod pinned_text;
 
 const CHATGPT_ACCOUNT_ID_HEADER: &str = "chatgpt-account-id";
+const ACCOUNT_ROUTING_OVERRIDE_HEADER: &str = "x-openai-account-routing-override";
+const DEFAULT_RISK_ROUTING_OVERRIDE: &str = "us_cr";
+
+/// 上游响应中的账号/组织/安装身份与会话 Cookie 头，不能随响应下发给下游客户端，
+/// 防止多账号池化切换时泄露上游账号身份或污染客户端 Cookie。
+/// 保留 `x-codex-turn-state` 及额度头（`x-codex-primary-*` / `x-codex-plan-type` 等）。
+pub(crate) fn is_private_upstream_response_header(name: &str) -> bool {
+    let name = name.trim();
+    [
+        "chatgpt-account-id",
+        "chatgpt-organization-id",
+        "chatgpt-org-id",
+        "chatgpt-project-id",
+        "openai-organization",
+        "openai-project",
+        "x-openai-organization",
+        "x-openai-project",
+        "x-codex-installation-id",
+        "x-codex-turn-metadata",
+        "x-openai-account-routing-override",
+        "set-cookie",
+    ]
+    .iter()
+    .any(|private| name.eq_ignore_ascii_case(private))
+}
 
 /// 待注入的切号通知消息
 static PENDING_INJECT_MSG: std::sync::LazyLock<Mutex<Option<String>>> =
@@ -291,6 +316,8 @@ struct ProxyState {
     client: Client,
     // Isolate ChatGPT HTTP (including large image uploads) from the HTTP/2 pool.
     chatgpt_http_client: Client,
+    /// Per-egress-node HTTP/1.1 client cache (keyed by proxy URL `socks5h://127.0.0.1:<port>`).
+    account_proxy_clients: Mutex<std::collections::HashMap<String, Client>>,
     /// Native Antigravity keeps one HTTP/1.1 connection pool per Google identity.
     antigravity_clients: Mutex<std::collections::HashMap<String, Client>>,
     app_handle: tauri::AppHandle,
@@ -609,6 +636,7 @@ pub fn start(
             store,
             client,
             chatgpt_http_client,
+            account_proxy_clients: Mutex::new(std::collections::HashMap::new()),
             antigravity_clients: Mutex::new(std::collections::HashMap::new()),
             app_handle,
             switching: AtomicBool::new(false),
@@ -787,6 +815,111 @@ fn leave_reserved_anchor(state: &ProxyState) -> Result<(), String> {
     }
 }
 
+fn account_limits(state: &ProxyState) -> Option<crate::account_limit::Limits> {
+    state
+        .store
+        .lock()
+        .ok()
+        .and_then(|store| crate::account_limit::Limits::from_settings(&store.settings))
+}
+
+/// 文字请求开始前占一个单号名额（见 account_limit.rs）；当前请求已占过就跳过。
+/// 名额挂在当前请求/这一轮上，结束时自动归还。排队超时照常放行。
+async fn throttle_account(state: &ProxyState, account: &str) {
+    let Some(limits) = account_limits(state) else { return };
+    if crate::concurrency::current_holds(account) {
+        return;
+    }
+    let (permit, waited) = crate::account_limit::acquire(account, limits).await;
+    if waited > 0 {
+        println!("[Proxy] account limit: {} waited {}ms", account, waited);
+        crate::concurrency::note_current("limit_wait_ms", &waited.to_string());
+    }
+    match permit {
+        Some(permit) => crate::concurrency::hold_current(permit),
+        None => crate::concurrency::note_current("limit_timeout", "queue_timeout_passed"),
+    }
+}
+
+/// 席位分摊：没有绑定的新会话分到最闲的可轮换订阅号（在途少、近 60 秒开得少者优先，
+/// 平手随机），并立刻记绑定，让后续轮次粘在同一个号上。只在 current 是订阅号时生效。
+fn spread_pick(state: &ProxyState, session_keys: &[String]) -> Option<(String, String)> {
+    let store = state.store.lock().ok()?;
+    if !store.settings.session_spread_enabled || session_keys.is_empty() {
+        return None;
+    }
+    let current_is_oauth = store
+        .current
+        .as_deref()
+        .and_then(|id| store.accounts.get(id))
+        .is_some_and(|a| a.is_chatgpt_oauth());
+    if !current_is_oauth {
+        return None;
+    }
+    let mut best: Option<(String, (u32, u32, u128))> = None;
+    for id in crate::spread_candidate_accounts(&store) {
+        if is_in_cooldown(state, &id) {
+            continue;
+        }
+        let Some(acc) = store.accounts.get(&id) else { continue };
+        if !acc.cached_quota.as_ref().map_or(true, |q| q.has_usable_quota())
+            || AccountStore::extract_access_token(&acc.auth_json).is_none()
+        {
+            continue;
+        }
+        let (in_flight, starts) = crate::account_limit::load(&id);
+        let key = (in_flight, starts, uuid::Uuid::new_v4().as_u128());
+        if best.as_ref().map_or(true, |(_, k)| key < *k) {
+            best = Some((id, key));
+        }
+    }
+    let (id, _) = best?;
+    let token = AccountStore::extract_access_token(&store.accounts.get(&id)?.auth_json)?;
+    drop(store);
+    for key in session_keys {
+        state.session_affinity.record_cache_hit(key, &id, 0);
+    }
+    println!("[Proxy] Session spread: {} → {}", session_keys[0], id);
+    Some((id, token))
+}
+
+/// 席位分摊开启时，WS 握手按会话选号：已有健康绑定就沿用，否则分到最闲的号。
+/// 握手阶段只有 header；codex 的 prompt_cache_key 与 session-id 相同，所以两种 key 都查/都记。
+fn ws_spread_account(state: &ProxyState, headers: &hyper::HeaderMap) -> Option<(String, String)> {
+    let enabled = state.store.lock().ok()?.settings.session_spread_enabled;
+    if !enabled {
+        return None;
+    }
+    let raw = ["session-id", "session_id", "x-session-id", "thread-id"]
+        .iter()
+        .find_map(|name| headers.get(*name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()))?
+        .to_string();
+    let keys = vec![format!("pck:{raw}"), format!("hdr:{raw}")];
+    for key in &keys {
+        let bound = {
+            let store = state.store.lock().ok()?;
+            state.session_affinity.lookup(key, |id| {
+                !is_in_cooldown(state, id)
+                    && store.accounts.get(id).is_some_and(|a| {
+                        a.is_chatgpt_oauth()
+                            && a.text_auto_switch_enabled
+                            && !a.is_banned
+                            && !a.is_logged_out
+                            && !a.is_token_invalid
+                            && a.cached_quota.as_ref().map_or(true, |q| q.has_usable_quota())
+                    })
+            }).and_then(|id| {
+                let token = AccountStore::extract_access_token(&store.accounts.get(&id)?.auth_json)?;
+                Some((id, token))
+            })
+        };
+        if bound.is_some() {
+            return bound;
+        }
+    }
+    spread_pick(state, &keys)
+}
+
 /// 优先按 session affinity 找一个健康的绑定账号；若 binding 还在并指向健康号 → 用它的 token；
 /// 否则落回 current。**不修改 store.current**，纯本次请求级别的 token override。
 ///
@@ -947,6 +1080,11 @@ async fn resolve_token_with_affinity(
         };
         let is_chatgpt = token.starts_with("eyJ");
         println!("[Proxy] Session affinity hit: {} → {}", sk, account_id);
+        return Ok((token, is_chatgpt, Some(account_id), false));
+    }
+
+    if let Some((account_id, token)) = spread_pick(state, &[sk.to_string()]) {
+        let is_chatgpt = token.starts_with("eyJ");
         return Ok((token, is_chatgpt, Some(account_id), false));
     }
 
@@ -1874,7 +2012,7 @@ async fn handle_models_with_antigravity(
         Ok(value) => value,
         Err(error) => return error_response(StatusCode::UNAUTHORIZED, &error),
     };
-    let (relay_base_url, chatgpt_account_id) = {
+    let (current_account_id, relay_base_url, chatgpt_account_id) = {
         let store = match state.store.lock() {
             Ok(store) => store,
             Err(error) => {
@@ -1886,6 +2024,7 @@ async fn handle_models_with_antigravity(
             .as_deref()
             .and_then(|id| store.accounts.get(id));
         (
+            store.current.clone(),
             account
                 .filter(|account| account.is_relay())
                 .and_then(|account| account.relay_base_url.clone()),
@@ -1918,9 +2057,12 @@ async fn handle_models_with_antigravity(
         reqwest::header::HeaderValue::from_static("identity"),
     );
     let client = if is_chatgpt {
-        &state.chatgpt_http_client
+        match chatgpt_http_client_for_account(&state, current_account_id.as_deref()) {
+            Ok(c) => c,
+            Err(error) => return error_response(StatusCode::BAD_GATEWAY, &error),
+        }
     } else {
-        &state.client
+        state.client.clone()
     };
     let response = match client.get(url).headers(headers).send().await {
         Ok(response) => response,
@@ -2590,6 +2732,67 @@ async fn recover_socket_quota_limit(state: &ProxyState, socket_id: Option<&str>)
             let _ = do_switch(state, &id, SwitchReason::WebSocketRateLimit);
         }
     }
+}
+
+/// `turn_rate_limit_exceeded`（"Codex is at capacity"）冷却时长：只是短时不选它，不标额度耗尽。
+const TURN_RATE_LIMIT_COOLDOWN_SECS: i64 = 300;
+
+fn is_turn_rate_limit(msg: &tungstenite::Message) -> bool {
+    let tungstenite::Message::Text(t) = msg else {
+        return false;
+    };
+    t.contains("turn_rate_limit_exceeded")
+        && crate::concurrency::ws_error(t)
+            .is_some_and(|(code, _)| code == "turn_rate_limit_exceeded")
+}
+
+/// 上游按账号限制开新轮次：短冷却该号并切到别的号，额度不动。
+fn switch_on_turn_rate_limit(state: &ProxyState, socket_id: Option<&str>) {
+    switch_away_briefly(state, socket_id, TURN_RATE_LIMIT_COOLDOWN_SECS, "turn_rate_limit_switch");
+}
+
+/// 短冷却某号并切到别的号，不动它的额度数据。`kind` 是日志里的事件类型。
+fn switch_away_briefly(state: &ProxyState, socket_id: Option<&str>, cooldown_secs: i64, kind: &str) {
+    let Some(failed_id) = socket_id else {
+        return;
+    };
+    let until = Utc::now().timestamp() + cooldown_secs;
+    if let Ok(mut cd) = state.quota_cooldown.lock() {
+        let entry = cd.entry(failed_id.to_string()).or_insert(until);
+        *entry = (*entry).max(until);
+    }
+    state.session_affinity.invalidate_account(failed_id);
+    let Some(_guard) = SwitchGuard::try_acquire(&state.switching) else {
+        return;
+    };
+    let unchanged = state
+        .store
+        .lock()
+        .ok()
+        .is_some_and(|store| store.current.as_deref() == Some(failed_id));
+    if !unchanged {
+        return;
+    }
+    let to = match pick_next_account(state) {
+        PickResult::Found { id, .. } if id != failed_id => id,
+        _ => {
+            crate::concurrency::log_note(
+                kind,
+                serde_json::json!({ "from": failed_id, "to": null, "result": "no_candidate" }),
+            );
+            return;
+        }
+    };
+    let result = do_switch(state, &to, SwitchReason::WebSocketRateLimit);
+    println!("[Proxy] {}: switch {} -> {} ({:?})", kind, failed_id, to, result.is_ok());
+    crate::concurrency::log_note(
+        kind,
+        serde_json::json!({
+            "from": failed_id,
+            "to": to,
+            "result": if result.is_ok() { "switched" } else { "switch_failed" },
+        }),
+    );
 }
 
 fn socket_may_publish_quota(current: Option<&str>, socket: Option<&str>) -> bool {
@@ -3418,6 +3621,49 @@ fn quota_switch_budget(pick: ChatInboundPick) -> u32 {
     }
 }
 
+/// 同一个号连续多少次「重试后仍为空」就判定它文本坏了、把 current 切走。
+///
+/// 12-03：07471f3d 被一次 429 自动切成 current 后，文本请求 100% 回空响应
+/// （3 小时 ~1500 次、成功 0 次），但空响应不触发切号，它就一直占着 current，
+/// OMS 质检全压在它身上排队。
+const EMPTY_SWITCH_THRESHOLD: u32 = 5;
+/// 判坏的号冷却多久，期间不会被选回来。
+const EMPTY_COOLDOWN_SECS: i64 = 30 * 60;
+/// 流内 `server_is_overloaded` / `at capacity` 触发后的默认短冷却时长（3 分钟，阶梯上限 15 分钟）。
+const SERVER_OVERLOADED_COOLDOWN_SECS: i64 = 3 * 60;
+/// 两次「空响应切号」之间的最小间隔：线路或上游整体出空时，不把整个号池轮一遍。
+const EMPTY_SWITCH_MIN_GAP_SECS: i64 = 300;
+
+#[derive(Default)]
+struct EmptyStreaks {
+    counts: std::collections::HashMap<String, u32>,
+    last_switch: i64,
+}
+
+impl EmptyStreaks {
+    /// 有输出：清零这个号的连续空响应。
+    fn ok(&mut self, account_id: &str) {
+        self.counts.remove(account_id);
+    }
+
+    /// 重试后仍为空：累加；到阈值且距上次空响应切号够久时返回 true（并占用这次切号）。
+    fn empty(&mut self, account_id: &str, now: i64) -> bool {
+        let n = self.counts.entry(account_id.to_string()).or_insert(0);
+        *n += 1;
+        if *n < EMPTY_SWITCH_THRESHOLD || now - self.last_switch < EMPTY_SWITCH_MIN_GAP_SECS {
+            return false;
+        }
+        self.counts.remove(account_id);
+        self.last_switch = now;
+        true
+    }
+}
+
+fn empty_streaks() -> &'static Mutex<EmptyStreaks> {
+    static S: std::sync::OnceLock<Mutex<EmptyStreaks>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Mutex::new(EmptyStreaks::default()))
+}
+
 /// 记录上游空响应时只保留有限文本，并移除认证 token，避免把凭据带入 proxy.log。
 fn redact_upstream(raw: &str, token: &str) -> String {
     static SECRETS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -3448,6 +3694,48 @@ fn upstream_event_summary(raw: &str) -> String {
         }
     }
     seen.iter().map(|(n, c)| format!("{n}x{c}")).collect::<Vec<_>>().join(",")
+}
+
+/// `error` / `response.failed` events from an upstream SSE body, reduced to what
+/// says why the request was rejected (code / type / message / param / status).
+/// The tail alone cannot show this: `response.failed` echoes the whole request
+/// config after its `error` field, so the reason falls outside the last 600 chars.
+fn upstream_error_events(raw: &str, token: &str) -> Vec<serde_json::Value> {
+    fn text(v: &serde_json::Value, key: &str, token: &str) -> serde_json::Value {
+        match v.get(key) {
+            Some(serde_json::Value::String(s)) => {
+                serde_json::Value::String(redact_upstream(s, token).chars().take(500).collect())
+            }
+            Some(other) if !other.is_null() => other.clone(),
+            _ => serde_json::Value::Null,
+        }
+    }
+    let mut out = Vec::new();
+    for payload in raw.lines().filter_map(|l| l.trim_start().strip_prefix("data:")).map(str::trim) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else { continue };
+        let (event, err, extra) = match v.get("type").and_then(|t| t.as_str()) {
+            // 两种形态都见过：字段在顶层，或包在 `error` 对象里。
+            Some("error") => ("error", v.get("error").filter(|e| e.is_object()).unwrap_or(&v), None),
+            Some(kind @ ("response.failed" | "response.incomplete")) => {
+                let resp = &v["response"];
+                (kind, &resp["error"], Some(resp))
+            }
+            _ => continue,
+        };
+        let mut entry = serde_json::json!({
+            "event": event,
+            "code": text(err, "code", token),
+            "type": text(err, "type", token),
+            "message": text(err, "message", token),
+            "param": text(err, "param", token),
+        });
+        if let Some(resp) = extra {
+            entry["status"] = text(resp, "status", token);
+            entry["incomplete_details"] = resp.get("incomplete_details").cloned().unwrap_or_default();
+        }
+        out.push(entry);
+    }
+    out
 }
 
 fn chat_has_output(response: &serde_json::Value) -> bool {
@@ -3515,6 +3803,10 @@ async fn handle_chat_inbound(
     if !requires_pro && hard_routed.is_none() {
         // Pool traffic must not spend a phone anchor at its text reserve either.
         let _ = leave_reserved_anchor(&state);
+    }
+
+    if let Some(resp) = text_pool_all_disabled_response(&state) {
+        return resp;
     }
 
     // 选供号。带标记 → 硬路由 / current；未标记的普通模型 → 账号池 current；
@@ -3678,6 +3970,8 @@ async fn handle_chat_inbound(
     // "下一轮又打到另一个账号上"的反面。SparkPro 是 glance 的通道，HardRoute 是
     // 用户明确指定的账号，两者都保持原样透回。
     let mut quota_switch_left = quota_switch_budget(pick);
+    // 连续空响应切号：一条入站请求最多触发一次。
+    let mut empty_switch_left = 1u32;
     loop {
         headers.insert("x-switcher-chat-account-id", account_id.parse().unwrap());
         let resp = match forward_chat_inbound_with_token(
@@ -3790,26 +4084,156 @@ async fn handle_chat_inbound(
         let parsed = crate::chat_inbound::responses_sse_to_chat(&raw, &model);
         // 有内容或有 tool_calls 就用它；否则（空响应）再试一次
         if chat_has_output(&parsed) {
+            if let Ok(mut streaks) = empty_streaks().lock() {
+                streaks.ok(&account_id);
+            }
+            clear_text_empty_response(&state.store, Some(&state.app_handle), &account_id);
             chat_resp = parsed;
             break;
         }
         let retrying = empty_retry_left > 0;
+        let has_upstream_error;
+        let has_server_overloaded;
+        {
+            let errors = upstream_error_events(&raw, &token);
+            let codes: Vec<String> = errors.iter().filter(|e| e["event"] == "error")
+                .filter_map(|e| e["code"].as_str().map(str::to_string)).collect();
+            has_upstream_error = !codes.is_empty();
+            has_server_overloaded = errors.iter().any(|e| {
+                let code = e["code"].as_str().unwrap_or("").to_lowercase();
+                let msg = e["message"].as_str().unwrap_or("").to_lowercase();
+                code == "server_is_overloaded"
+                    || code == "server_overloaded"
+                    || code == "model_at_capacity"
+                    || code == "policy_capacity_unavailable"
+                    || msg.contains("our servers are currently overloaded")
+                    || msg.contains("selected model is at capacity")
+                    || msg.contains("is at capacity")
+            });
+            if codes.is_empty() {
+                crate::concurrency::record_error("upstream_empty_response", None);
+            }
+            for code in codes {
+                crate::concurrency::record_error(&code, None);
+            }
+        }
         let actual_name = state.store.lock().ok()
             .and_then(|store| store.accounts.get(&account_id).map(|account| account.name.clone()));
         println!("[ChatInbound] {} {}",
-            if retrying { "空响应，重试一次" } else { "空响应，重试后仍为空" },
+            if has_server_overloaded {
+                "流内 server_is_overloaded（按账号级 503 冷却并切号）"
+            } else if retrying {
+                "空响应，重试一次"
+            } else {
+                "空响应，重试后仍为空"
+            },
             serde_json::json!({
                 "request_id": sid, "account_id": account_id, "account": actual_name,
                 "model": model, "upstream_status": status.as_u16(),
                 "upstream_body_bytes": upstream_body_bytes,
                 "upstream_body_preview": upstream_preview(&raw, &token),
                 "upstream_events": upstream_event_summary(&raw),
+                "upstream_errors": upstream_error_events(&raw, &token),
                 "upstream_body_tail": upstream_tail(&raw, &token),
                 "has_tools": has_tools, "has_images": image_count > 0,
                 "image_count": image_count, "retrying": retrying,
             })
         );
+        // 流内 server_is_overloaded 按账号级 503 处理：不浪费同号重试，立刻冷却并切到健康号重发。
+        if has_server_overloaded {
+            let disabled = record_text_risk_signal(
+                &state.store,
+                Some(&state.app_handle),
+                &account_id,
+                RiskSignalKind::ServerOverloaded,
+            );
+            let cooldown_secs = if disabled {
+                EMPTY_COOLDOWN_SECS
+            } else {
+                SERVER_OVERLOADED_COOLDOWN_SECS
+            };
+            state.session_affinity.invalidate_account(&account_id);
+            if let Ok(mut cd) = state.quota_cooldown.lock() {
+                cd.insert(account_id.clone(), Utc::now().timestamp() + cooldown_secs);
+            }
+            let follows_current =
+                matches!(pick, ChatInboundPick::FollowCurrent | ChatInboundPick::PoolCurrent);
+            if follows_current && empty_switch_left > 0 {
+                empty_switch_left -= 1;
+                match pick_next_account(&state) {
+                    PickResult::Found { id, token: next } if id != account_id => {
+                        match do_switch(&state, &id, SwitchReason::EmptyResponses) {
+                            Ok(()) => {
+                                println!(
+                                    "[ChatInbound] {} 触发 server_is_overloaded（按账号级 503 处理）：冷却 {} 分钟{}，已切到健康号 {} 并重试",
+                                    actual_name.as_deref().unwrap_or(&account_id),
+                                    cooldown_secs / 60,
+                                    if disabled { " + 已移出常规切号" } else { "" },
+                                    id
+                                );
+                                token = next;
+                                account_id = id;
+                                continue;
+                            }
+                            Err(e) => eprintln!("[ChatInbound] server_is_overloaded 切号失败：{}", e),
+                        }
+                    }
+                    _ => eprintln!(
+                        "[ChatInbound] {} 触发 server_is_overloaded，已冷却 {} 分钟但无其他健康号可切",
+                        account_id,
+                        cooldown_secs / 60
+                    ),
+                }
+            } else if follows_current {
+                switch_away_from_risk_account(&state, &account_id);
+            }
+            return empty_chat_response(&sid);
+        }
         if !retrying {
+            if !has_upstream_error {
+                if record_text_risk_signal(&state.store, Some(&state.app_handle), &account_id, RiskSignalKind::SilentEmpty) {
+                    switch_away_from_risk_account(&state, &account_id);
+                }
+            }
+            let follows_current =
+                matches!(pick, ChatInboundPick::FollowCurrent | ChatInboundPick::PoolCurrent);
+            let should_switch = follows_current
+                && !has_upstream_error
+                && empty_switch_left > 0
+                && empty_streaks()
+                    .lock()
+                    .map(|mut s| s.empty(&account_id, Utc::now().timestamp()))
+                    .unwrap_or(false);
+            if should_switch {
+                empty_switch_left -= 1;
+                state.session_affinity.invalidate_account(&account_id);
+                if let Ok(mut cd) = state.quota_cooldown.lock() {
+                    cd.insert(account_id.clone(), Utc::now().timestamp() + EMPTY_COOLDOWN_SECS);
+                }
+                match pick_next_account(&state) {
+                    PickResult::Found { id, token: next } if id != account_id => {
+                        match do_switch(&state, &id, SwitchReason::EmptyResponses) {
+                            Ok(()) => {
+                                println!(
+                                    "[ChatInbound] {} 连续 {} 次空响应，判定文本异常：冷却 {} 分钟，已切到账号 {} 并重试",
+                                    actual_name.as_deref().unwrap_or(&account_id),
+                                    EMPTY_SWITCH_THRESHOLD,
+                                    EMPTY_COOLDOWN_SECS / 60,
+                                    id
+                                );
+                                token = next;
+                                account_id = id;
+                                continue;
+                            }
+                            Err(e) => eprintln!("[ChatInbound] 空响应切号失败：{}", e),
+                        }
+                    }
+                    _ => eprintln!(
+                        "[ChatInbound] {} 连续空响应，但没有可切的健康号，保持不变",
+                        account_id
+                    ),
+                }
+            }
             return empty_chat_response(&sid);
         }
         empty_retry_left -= 1;
@@ -3834,7 +4258,123 @@ async fn handle_chat_inbound(
     }
 }
 
+/// 并发日志里的账号状态（名称、套餐、剩余额度）。
+fn concurrency_account_meta(state: &ProxyState, id: Option<&str>) -> Option<crate::concurrency::AccountMeta> {
+    let id = id?;
+    let store = state.store.lock().ok()?;
+    let account = store.accounts.get(id)?;
+    let quota = account.cached_quota.as_ref();
+    Some(crate::concurrency::AccountMeta {
+        name: account.name.clone(),
+        plan: quota.map(|q| q.plan_type.clone()),
+        five_hour_left: quota.map(|q| q.five_hour_left),
+        weekly_left: quota.map(|q| q.weekly_left),
+    })
+}
+
+/// 账号 id → 显示名，给并发统计用。
+fn account_display_names(state: &ProxyState) -> std::collections::HashMap<String, String> {
+    state
+        .store
+        .lock()
+        .map(|store| store.accounts.values().map(|a| (a.id.clone(), a.name.clone())).collect())
+        .unwrap_or_default()
+}
+
+/// 并发统计外壳：记录来源、在途时长（含流式响应体）和错误状态，再交给真正的处理。
 async fn handle_request(
+    state: Arc<ProxyState>,
+    req: Request<Incoming>,
+    peer_addr: SocketAddr,
+) -> Result<Response<ProxyBody>, Infallible> {
+    if req.method() == Method::GET && req.uri().path() == "/stats/concurrency" {
+        let body = crate::concurrency::snapshot(&account_display_names(&state));
+        return Ok(Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full_body(Bytes::from(body.to_string())))
+            .unwrap());
+    }
+    let labels = state
+        .store
+        .lock()
+        .map(|store| store.settings.concurrency_source_labels.clone())
+        .unwrap_or_default();
+    let tag = crate::concurrency::tag_for(peer_addr.ip(), req.headers(), &labels);
+    // WS 升级在桥接任务里按轮次统计；GET（models、usage 之类）不算推理请求。
+    if is_websocket_upgrade(&req) {
+        let started = std::time::Instant::now();
+        let result = crate::concurrency::with_request(tag.clone(), None, handle_request_inner(state, req, peer_addr)).await;
+        let Ok(response) = result;
+        let status = response.status();
+        if status != StatusCode::SWITCHING_PROTOCOLS {
+            crate::concurrency::with_request(tag, None, async {
+                crate::concurrency::record_error(&format!("ws_reject_{}", status.as_u16()), None);
+                crate::concurrency::log_note("ws_reject", serde_json::json!({
+                    "status": status.as_u16(),
+                    "dur_ms": started.elapsed().as_millis() as u64,
+                }));
+            })
+            .await;
+        }
+        return Ok(response);
+    }
+    if req.method() != Method::POST {
+        return crate::concurrency::with_request(tag, None, handle_request_inner(state, req, peer_addr)).await;
+    }
+    let path = req.uri().path().to_string();
+    let guard = crate::concurrency::begin(crate::concurrency::Kind::Http, tag.clone(), &path);
+    let id = guard.id();
+    if path.contains("/images/") {
+        crate::concurrency::annotate(id, Some("图片接口"), None, None);
+    }
+    let result = crate::concurrency::with_request(tag.clone(), Some(id), handle_request_inner(state, req, peer_addr)).await;
+    let Ok(response) = result;
+    let status = response.status();
+    crate::concurrency::set_status(id, status.as_u16());
+    for name in [
+        "x-request-id",
+        "x-oai-request-id",
+        "openai-request-id",
+        "cf-ray",
+        "retry-after",
+        "x-codex-primary-used-percent",
+        "x-codex-secondary-used-percent",
+        "x-switcher-account",
+    ] {
+        if let Some(value) = response.headers().get(name).and_then(|v| v.to_str().ok()) {
+            crate::concurrency::set_upstream(id, name, value);
+        }
+    }
+    if status.is_client_error() || status.is_server_error() {
+        crate::concurrency::note_error(Some(id), &format!("http_{}", status.as_u16()), None);
+    }
+    // 守卫跟着响应体走：SSE 流结束（或客户端断开）时才算请求结束；顺便记首字节和流内错误。
+    let (parts, body) = response.into_parts();
+    let mut first_frame = true;
+    let is_error_status = status.is_client_error() || status.is_server_error();
+    let mut error_body_seen = false;
+    let body = body
+        .map_frame(move |frame| {
+            let id = guard.id();
+            if first_frame {
+                first_frame = false;
+                crate::concurrency::mark_first_byte(id);
+            }
+            if let Some(data) = frame.data_ref() {
+                if is_error_status && !error_body_seen {
+                    error_body_seen = true;
+                    crate::concurrency::set_error_body(id, data);
+                }
+                crate::concurrency::sniff_sse(id, data);
+            }
+            frame
+        })
+        .boxed_unsync();
+    Ok(Response::from_parts(parts, body))
+}
+
+async fn handle_request_inner(
     state: Arc<ProxyState>,
     req: Request<Incoming>,
     peer_addr: SocketAddr,
@@ -4071,6 +4611,13 @@ async fn handle_request(
         }
     }
 
+    // 所有 ChatGPT 账号均关闭「常规切号」时，在软件内直接拦截文本请求，不发往上游也不转发 Server。
+    if effective_relay.is_none() {
+        if let Some(resp) = text_pool_all_disabled_response(&state) {
+            return Ok(resp);
+        }
+    }
+
     // 提取 session_key：用于 affinity 路由 + cache hit 记账（client 模式 affinity 由 Server 处理）
     let session_key = crate::session_affinity::extract_session_key(&body_bytes, &req_headers);
 
@@ -4205,14 +4752,14 @@ async fn handle_request(
     } else {
         body_bytes
     };
-    let session_affinity_ctx = match (session_key.clone(), used_account_id.clone()) {
-        (Some(sk), Some(aid)) => Some(AffinityCtx {
-            affinity: state.session_affinity.clone(),
-            session_key: sk,
-            account_id: aid,
-        }),
-        _ => None,
-    };
+    let session_affinity_ctx = used_account_id.clone().map(|aid| AffinityCtx {
+        affinity: state.session_affinity.clone(),
+        session_key: session_key.clone(),
+        account_id: aid,
+        store: state.store.clone(),
+        app_handle: Some(state.app_handle.clone()),
+        proxy_state: Some(state.clone()),
+    });
     let turn_state_cache_key = if is_chatgpt {
         replayable_worker_turn_state_key(&req_headers)
     } else {
@@ -4534,6 +5081,7 @@ async fn handle_request(
     let is_compact_path = path_and_query.contains("/responses/compact");
     if status_code == reqwest::StatusCode::TOO_MANY_REQUESTS && is_compact_path {
         let resp_bytes = upstream_resp.bytes().await.unwrap_or_default();
+        crate::concurrency::note_upstream_reject("compact", 429, &resp_bytes);
         if hard_routed {
             println!("[Proxy] Hard route 严格模式：compact 429 原样透回");
             return Ok(Response::builder()
@@ -4622,6 +5170,9 @@ async fn handle_request(
             );
             let mut builder = Response::builder().status(retry_status);
             for (k, v) in retry_headers.iter() {
+                if is_private_upstream_response_header(k.as_str()) {
+                    continue;
+                }
                 builder = builder.header(k, v);
             }
             return Ok(builder
@@ -4637,6 +5188,7 @@ async fn handle_request(
     if status_code == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let resp_429_headers = upstream_resp.headers().clone();
         let resp_bytes = upstream_resp.bytes().await.unwrap_or_default();
+        crate::concurrency::note_upstream_reject("http", 429, &resp_bytes);
         if hard_routed {
             println!("[Proxy] Hard route 严格模式：429 原样透回");
             return Ok(Response::builder()
@@ -4694,6 +5246,7 @@ async fn handle_request(
                     let s = retry_resp.status();
                     if s == reqwest::StatusCode::OK {
                         println!("[Proxy] 429 capacity 同号 retry 第 {} 次成功", attempt);
+                        crate::concurrency::note_current("proxy_retry", &format!("429_capacity_same_account_ok_attempt_{}", attempt));
                         if is_sse_response(&retry_resp) {
                             let h = retry_resp.headers().clone();
                             let stream = retry_resp.bytes_stream().boxed();
@@ -4732,6 +5285,7 @@ async fn handle_request(
                 }
             }
             println!("[Proxy] 429 capacity 同号 retry 三次都失败，降级走切号兜底");
+            crate::concurrency::note_current("proxy_retry", "429_capacity_same_account_failed_3_then_switch");
             // 撑不住 → 切号兜底
         }
 
@@ -4756,6 +5310,7 @@ async fn handle_request(
                 .trim_start_matches(CHATGPT_ORIGIN);
             log_429_detail("http", path, &label, &resp_bytes, Some(&resp_429_headers), &info);
             println!("[Proxy] HTTP 429 (per-account 限额)，按 429 类型冷却并切号...");
+            crate::concurrency::note_current("proxy_switch", "429_per_account_switch");
             if let Some(account_id) = limited_id.as_deref() {
                 mark_account_rate_limited(&state, account_id, &info);
             }
@@ -4801,6 +5356,7 @@ async fn handle_request(
             || body_lower.contains("server_is_overloaded")
             || body_lower.contains("slow_down");
         if is_capacity {
+            crate::concurrency::note_upstream_reject("capacity", status_code.as_u16(), &resp_bytes);
             println!(
                 "[Proxy] 上游 {} + 容量满，同号 backoff retry...",
                 status_code
@@ -4827,6 +5383,7 @@ async fn handle_request(
                     let s = retry_resp.status();
                     if s == reqwest::StatusCode::OK {
                         println!("[Proxy] 容量满同号 retry 第 {} 次成功", attempt);
+                        crate::concurrency::note_current("proxy_retry", &format!("5xx_capacity_same_account_ok_attempt_{}", attempt));
                         // 200 + SSE 走 bootstrap，否则透传
                         if is_sse_response(&retry_resp) {
                             let h = retry_resp.headers().clone();
@@ -4866,6 +5423,7 @@ async fn handle_request(
                 }
             }
             println!("[Proxy] 容量满同号 retry 三次都失败，降级走切号兜底");
+            crate::concurrency::note_current("proxy_retry", "5xx_capacity_same_account_failed_3_then_switch");
             // 撑不住 → 当 quota 路径处理（切号），最后兜底也失败再返 502
             if let Some(resp) = dispatch_quota_switch_retry(
                 &state,
@@ -5499,6 +6057,102 @@ fn chatgpt_account_id_for_token(state: &ProxyState, token: &str) -> Option<Strin
         .and_then(|account| AccountStore::extract_account_id(&account.auth_json))
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ClientIdentity {
+    installation_id: Option<String>,
+    os: Option<String>,
+    version: Option<String>,
+}
+
+fn client_identity(_state: &ProxyState) -> ClientIdentity {
+    crate::client_identity::current()
+        .map(|i| ClientIdentity { installation_id: i.installation_id, os: i.os, version: i.version })
+        .unwrap_or_default()
+}
+
+/// 把出站请求头里的设备指纹统一成 Server 那台机器的实际值：
+/// `x-codex-installation-id`、`x-codex-turn-metadata.installation_id`、User-Agent 的系统段。
+fn unify_client_identity_headers(headers: &mut reqwest::header::HeaderMap, identity: &ClientIdentity) {
+    use reqwest::header::{HeaderValue, USER_AGENT};
+    if let Some(id) = identity.installation_id.as_deref() {
+        if headers.contains_key("x-codex-installation-id") {
+            if let Ok(v) = HeaderValue::from_str(id) {
+                headers.insert("x-codex-installation-id", v);
+            }
+        }
+        let meta = headers
+            .get("x-codex-turn-metadata")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok());
+        if let Some(mut meta) = meta {
+            if meta.get("installation_id").and_then(|v| v.as_str()).is_some_and(|v| v != id) {
+                meta["installation_id"] = serde_json::Value::String(id.to_string());
+                if let Ok(v) = HeaderValue::from_str(&meta.to_string()) {
+                    headers.insert("x-codex-turn-metadata", v);
+                }
+            }
+        }
+    }
+    let Some(original) = headers.get(USER_AGENT).and_then(|v| v.to_str().ok()).map(str::to_string) else {
+        return;
+    };
+    let mut ua = original.clone();
+    if let Some(os) = identity.os.as_deref() {
+        ua = rewrite_user_agent_os(&ua, os).unwrap_or(ua);
+    }
+    if let Some(version) = identity.version.as_deref() {
+        ua = rewrite_user_agent_version(&ua, version).unwrap_or(ua);
+    }
+    if ua != original {
+        if let Ok(v) = HeaderValue::from_str(&ua) {
+            headers.insert(USER_AGENT, v);
+        }
+    }
+}
+
+/// `codex_exec/0.160.0 (…) unknown (codex_exec; 0.160.0)` → 两处版本号都换成 `version`。
+/// 只改 codex CLI 系（codex_exec / codex_cli_rs 等），桌面端的版本体系不同，不动。
+fn rewrite_user_agent_version(ua: &str, version: &str) -> Option<String> {
+    let (product, rest) = ua.split_once('/')?;
+    if !product.starts_with("codex_") {
+        return None;
+    }
+    let original = rest.split(|c: char| c.is_whitespace()).next()?;
+    (!original.is_empty() && original != version).then(|| ua.replace(original, version))
+}
+
+/// `codex_exec/0.160.0 (Ubuntu 22.04; x86_64) …` → 把第一个括号里的系统段换成 `os`。
+fn rewrite_user_agent_os(ua: &str, os: &str) -> Option<String> {
+    let open = ua.find('(')?;
+    let close = open + ua[open..].find(')')?;
+    (ua[open + 1..close] != *os).then(|| format!("{}({}){}", &ua[..open], os, &ua[close + 1..]))
+}
+
+/// 请求体（HTTP body / WS response.create 帧）里 `client_metadata["x-codex-installation-id"]`
+/// 的原值换成设定值。只做字符串替换，不重排 JSON。
+fn unify_client_identity_body(text: &str, identity: &ClientIdentity) -> Option<String> {
+    let id = identity.installation_id.as_deref()?;
+    if !text.contains("x-codex-installation-id") {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let original = value
+        .get("client_metadata")
+        .and_then(|m| m.get("x-codex-installation-id"))
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty() && *v != id)?;
+    Some(text.replace(original, id))
+}
+
+fn unify_ws_frame(msg: tungstenite::Message, identity: &ClientIdentity) -> tungstenite::Message {
+    if let tungstenite::Message::Text(ref text) = msg {
+        if let Some(rewritten) = unify_client_identity_body(text, identity) {
+            return tungstenite::Message::Text(rewritten.into());
+        }
+    }
+    msg
+}
+
 /// 最终出站前原子绑定 bearer token 与其 ChatGPT workspace account id。
 /// 先删除任何客户端/桌面壳传入的旧 account id，再按本次实际选择的 token 重建。
 fn bind_reqwest_upstream_identity(
@@ -5557,6 +6211,7 @@ fn build_upstream_headers(
             || lower == "content-length"
             || lower == "transfer-encoding"
             || lower == "trailer"
+            || lower == "accept-encoding"
         {
             continue;
         }
@@ -5592,6 +6247,12 @@ fn build_upstream_headers(
     if let Ok(host_val) = reqwest::header::HeaderValue::from_str(upstream_host) {
         h.insert(reqwest::header::HOST, host_val);
     }
+    // 本代理使用无自动解压的 reqwest client，且需要对响应体做 SSE 嗅探 / JSON 解析。
+    // 统一声明 identity，避免上游返回 gzip/br 导致客户端或代理侧解包失败（如 Codex 0.177.1 刷 /v1/models 失败）。
+    h.insert(
+        reqwest::header::ACCEPT_ENCODING,
+        reqwest::header::HeaderValue::from_static("identity"),
+    );
     h
 }
 
@@ -5616,6 +6277,12 @@ fn build_chat_relay_upstream_headers(upstream_host: &str) -> reqwest::header::He
     if let Ok(host_val) = reqwest::header::HeaderValue::from_str(upstream_host) {
         h.insert(reqwest::header::HOST, host_val);
     }
+    // 本代理使用无自动解压的 reqwest client，且需要对响应体做 SSE 嗅探 / JSON 解析。
+    // 统一声明 identity，避免上游返回 gzip/br 导致客户端或代理侧解包失败（如 Codex 0.177.1 刷 /v1/models 失败）。
+    h.insert(
+        reqwest::header::ACCEPT_ENCODING,
+        reqwest::header::HeaderValue::from_static("identity"),
+    );
     h
 }
 
@@ -6035,17 +6702,48 @@ async fn forward_with_client(
         state.store.lock().ok().and_then(|s|s.accounts.get(id).and_then(|a|AccountStore::extract_account_id(&a.auth_json)))
     } else { chatgpt_account_id_for_token(state, token) };
     bind_reqwest_upstream_identity(&mut headers, token, chatgpt_account_id.as_deref());
+    let identity = client_identity(state);
+    unify_client_identity_headers(&mut headers, &identity);
+    let unified_body = std::str::from_utf8(body)
+        .ok()
+        .and_then(|text| unify_client_identity_body(text, &identity))
+        .map(Bytes::from);
+    let body = unified_body.as_ref().unwrap_or(body);
 
     println!("[Proxy] → upstream: {} {}", method, upstream_url);
     let request_id = if pinned_id.is_some() || route == "chat_http1" { pin_request_id.unwrap_or_else(uuid::Uuid::new_v4) } else { uuid::Uuid::new_v4() };
+    let resolved_account_id = pinned_id.clone().or(chat_account_id).or_else(|| account_store_id_for_token(state, token));
     if url::Url::parse(upstream_url).ok().is_some_and(|u|u.path().contains("/responses") || u.path().ends_with("/chat/completions")) {
-        let account_id=pinned_id.clone().or(chat_account_id).or_else(||account_store_id_for_token(state,token));
+        let account_id = resolved_account_id.clone();
         let model=request_model(body).or_else(||decode_request_body_for_routing(base_headers,body).ok().and_then(|body|request_model(&body)));
         pinned_text::log(&request_id.to_string(),account_id.as_deref(),model.as_deref(),pinned_id.is_some(),None);
+        crate::concurrency::annotate_current(model.as_deref(),account_id.as_deref(),concurrency_account_meta(state,account_id.as_deref()));
+        headers.remove(ACCOUNT_ROUTING_OVERRIDE_HEADER);
+        if token.starts_with("eyJ") {
+            if let Some(id) = account_id.as_deref() {
+                if let Some(override_val) = routing_override_for_account(state, id) {
+                    if let Ok(hv) = reqwest::header::HeaderValue::from_str(&override_val) {
+                        headers.insert(
+                            reqwest::header::HeaderName::from_static(ACCOUNT_ROUTING_OVERRIDE_HEADER),
+                            hv,
+                        );
+                    }
+                }
+                throttle_account(state, id).await;
+            }
+        }
+        if let Some(key)=serde_json::from_slice::<serde_json::Value>(body).ok().or_else(||decode_request_body_for_routing(base_headers,body).ok().and_then(|b|serde_json::from_slice(&b).ok())).and_then(|v|v.get("prompt_cache_key").and_then(|k|k.as_str()).map(str::to_string)) {
+            crate::concurrency::session_current(&key);
+        }
     }
+    let effective_client = if token.starts_with("eyJ") {
+        chatgpt_http_client_for_account(state, resolved_account_id.as_deref())?
+    } else {
+        client.clone()
+    };
     let started = std::time::Instant::now();
     println!("[ProxyTransport] id={} phase=send route={} body_bytes={}", request_id, route, body.len());
-    let result = client
+    let result = effective_client
         .request(
             reqwest::Method::from_bytes(method.as_str().as_bytes())
                 .unwrap_or(reqwest::Method::POST),
@@ -6430,12 +7128,16 @@ async fn dispatch_quota_switch_retry(
 }
 
 /// 用于把"该请求归属于哪个 session、用了哪个号"信息传到响应解析末尾，
-/// 让 end_signal 在看到 cached_tokens>0 时把 binding 记进 SessionAffinity。
+/// 让 end_signal 在看到 cached_tokens>0 时把 binding 记进 SessionAffinity，
+/// 并被动监测空响应（HTTP 200 但无正文/无 response.completed）。
 #[derive(Clone)]
 struct AffinityCtx {
     affinity: Arc<SessionAffinity>,
-    session_key: String,
+    session_key: Option<String>,
     account_id: String,
+    store: Arc<Mutex<AccountStore>>,
+    app_handle: Option<tauri::AppHandle>,
+    proxy_state: Option<Arc<ProxyState>>,
 }
 
 /// Metadata carried to the response boundary for turn-state observation and
@@ -6486,13 +7188,442 @@ fn rewrite_prompt_cache_key(body: &Bytes, account_id: &str) -> Bytes {
 }
 
 fn make_affinity_ctx(state: &ProxyState, session_key: Option<&str>) -> Option<AffinityCtx> {
-    let sk = session_key?;
     let aid = state.store.lock().ok().and_then(|s| s.current.clone())?;
     Some(AffinityCtx {
         affinity: state.session_affinity.clone(),
-        session_key: sk.to_string(),
+        session_key: session_key.map(str::to_string),
         account_id: aid,
+        store: state.store.clone(),
+        app_handle: Some(state.app_handle.clone()),
+        proxy_state: None,
     })
+}
+
+fn make_pinned_affinity_ctx(state: &ProxyState, account_id: &str) -> AffinityCtx {
+    AffinityCtx {
+        affinity: state.session_affinity.clone(),
+        session_key: None,
+        account_id: account_id.to_string(),
+        store: state.store.clone(),
+        app_handle: Some(state.app_handle.clone()),
+        proxy_state: None,
+    }
+}
+
+const AUTO_DISABLE_TEXT_EMPTY_STREAK: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RiskSignalKind {
+    SilentEmpty,
+    ServerOverloaded,
+}
+
+/// 判断一条 HTTP 200 SSE 响应是否为「静默空响应」（仅含 response.created，无正文、无 completed、无 error 事件）。
+fn is_silent_empty_sse_response(buf: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(buf);
+    if !s.contains("response.created") {
+        return false;
+    }
+    if s.contains("response.completed")
+        || s.contains("response.output_text.delta")
+        || s.contains("response.function_call_arguments.delta")
+        || s.contains("event: error")
+        || s.contains("\"type\":\"error\"")
+        || s.contains("\"type\": \"error\"")
+    {
+        return false;
+    }
+    true
+}
+
+/// 判断一条 HTTP 200 SSE 响应是否为上游流内 `server_is_overloaded` / `server_overloaded` / `Selected model is at capacity` 拒绝（风控/过载号常见伪装错误）。
+fn is_sse_server_overloaded(buf: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(buf);
+    if s.contains("response.completed") || s.contains("response.output_text.delta") {
+        return false;
+    }
+    let lower = s.to_lowercase();
+    lower.contains("server_is_overloaded")
+        || lower.contains("server_overloaded")
+        || lower.contains("our servers are currently overloaded")
+        || lower.contains("selected model is at capacity")
+        || lower.contains("model_at_capacity")
+        || lower.contains("policy_capacity_unavailable")
+        || lower.contains("is at capacity")
+}
+
+/// 仅对已标记风控/过载的 ChatGPT OAuth 账号返回 `x-openai-account-routing-override` 值（默认 `us_cr`）；
+/// 健康账号返回 `None`，不附加该请求头。
+fn account_proxy_node_name(state: &ProxyState, account_id: Option<&str>) -> Option<String> {
+    let aid = account_id?;
+    state.store.lock().ok().and_then(|s| {
+        let acc = s.accounts.get(aid)?;
+        if !acc.is_chatgpt_oauth() {
+            return None;
+        }
+        acc.proxy_node
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// 按账号绑定的出口代理节点返回独立 HTTP/1.1 Client；
+/// 未绑定节点（`None`）时返回默认 `chatgpt_http_client`（走当前 Clash Verge ChatGPT 节点）；
+/// 已绑定但本地节点表缺失时 fail-closed 返回错误，绝不静默回退默认 IP。
+fn chatgpt_http_client_for_account(
+    state: &ProxyState,
+    account_id: Option<&str>,
+) -> Result<Client, String> {
+    let Some(node_name) = account_proxy_node_name(state, account_id) else {
+        return Ok(state.chatgpt_http_client.clone());
+    };
+    let Some(proxy_url) = crate::proxy_nodes::proxy_url_for(&node_name) else {
+        return Err(format!(
+            "账号绑定的出口节点 {} 不在本地节点表 nodes.json 中（fail-closed，禁止回退默认 IP）",
+            node_name
+        ));
+    };
+    if let Ok(cache) = state.account_proxy_clients.lock() {
+        if let Some(client) = cache.get(&proxy_url) {
+            return Ok(client.clone());
+        }
+    }
+    let proxy = reqwest::Proxy::all(&proxy_url)
+        .map_err(|e| format!("proxy node {node_name} ({proxy_url}) invalid: {e}"))?;
+    let client = Client::builder()
+        .http1_only()
+        .proxy(proxy)
+        .build()
+        .map_err(|e| format!("proxy node {node_name} http client build failed: {e}"))?;
+    if let Ok(mut cache) = state.account_proxy_clients.lock() {
+        cache.insert(proxy_url, client.clone());
+    }
+    Ok(client)
+}
+
+async fn connect_ws_for_account(
+    state: &ProxyState,
+    account_id: Option<&str>,
+    req: tungstenite::http::Request<()>,
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tungstenite::http::Response<Option<Vec<u8>>>,
+    ),
+    String,
+> {
+    let Some(node_name) = account_proxy_node_name(state, account_id) else {
+        return tokio_tungstenite::connect_async(req)
+            .await
+            .map_err(|e| e.to_string());
+    };
+    let Some(proxy_port) = crate::proxy_nodes::proxy_port_for(&node_name) else {
+        return Err(format!(
+            "账号绑定的出口节点 {} 不在本地节点表 nodes.json 中（fail-closed，禁止回退默认 IP）",
+            node_name
+        ));
+    };
+    let uri = req.uri();
+    let host = uri
+        .host()
+        .ok_or_else(|| format!("websocket uri missing host: {uri}"))?
+        .to_string();
+    let port = uri.port_u16().unwrap_or_else(|| {
+        if uri.scheme_str() == Some("ws") {
+            80
+        } else {
+            443
+        }
+    });
+    let tcp = crate::proxy_nodes::connect_via_socks5(proxy_port, &host, port).await?;
+    tokio_tungstenite::client_async_tls_with_config(req, tcp, None, None)
+        .await
+        .map_err(|e| format!("proxy node {node_name} (127.0.0.1:{proxy_port}) ws handshake failed: {e}"))
+}
+
+fn routing_override_for_account(state: &ProxyState, account_id: &str) -> Option<String> {
+    state.store.lock().ok().and_then(|s| {
+        let acc = s.accounts.get(account_id)?;
+        if !acc.is_chatgpt_oauth() {
+            return None;
+        }
+        acc.routing_override
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                (acc.empty_response_streak >= AUTO_DISABLE_TEXT_EMPTY_STREAK)
+                    .then(|| DEFAULT_RISK_ROUTING_OVERRIDE.to_string())
+            })
+    })
+}
+
+fn apply_ws_routing_override(
+    state: &ProxyState,
+    token: &str,
+    headers: &mut tungstenite::http::HeaderMap,
+) {
+    headers.remove(ACCOUNT_ROUTING_OVERRIDE_HEADER);
+    if !token.starts_with("eyJ") {
+        return;
+    }
+    let Some(aid) = account_store_id_for_token(state, token) else {
+        return;
+    };
+    if let Some(val) = routing_override_for_account(state, &aid) {
+        if let Ok(hv) = HeaderValue::from_str(&val) {
+            headers.insert(HeaderName::from_static(ACCOUNT_ROUTING_OVERRIDE_HEADER), hv);
+        }
+    }
+}
+
+/// 返回 `true` 表示即使启用 `us_cr` 后仍持续失败，需自动关闭「常规切号」并切走当前号。
+/// 首次命中风控阈值时先自动启用 `routing_override = Some("us_cr")` 救援，不直接踢出。
+fn record_text_risk_signal(
+    store: &Arc<Mutex<AccountStore>>,
+    app_handle: Option<&tauri::AppHandle>,
+    account_id: &str,
+    kind: RiskSignalKind,
+) -> bool {
+    if account_id.is_empty() {
+        return false;
+    }
+    let (rescue_threshold, disable_threshold) = match kind {
+        RiskSignalKind::SilentEmpty => (
+            Some(AUTO_DISABLE_TEXT_EMPTY_STREAK),
+            AUTO_DISABLE_TEXT_EMPTY_STREAK + 2,
+        ),
+        // server_is_overloaded / at capacity 只做短冷却并切走流量，不再自动关闭「常规切号」
+        // 复选框（避免 OpenAI 模型高峰期把全池健康号误踢光）。
+        RiskSignalKind::ServerOverloaded => (None, u32::MAX),
+    };
+    let kind_label = match kind {
+        RiskSignalKind::SilentEmpty => "静默空响应",
+        RiskSignalKind::ServerOverloaded => "server_is_overloaded",
+    };
+    let mut remote_sync: Option<(String, String, String, String)> = None;
+    let mut changed = false;
+    let mut should_switch_away = false;
+    if let Ok(mut s) = store.lock() {
+        let remote_cfg = if s.settings.remote_mode == "client" && !s.settings.remote_shared_secret.is_empty() {
+            Some((
+                s.settings.remote_server_url.clone(),
+                s.settings.remote_server_url_fallback.clone(),
+                s.settings.remote_shared_secret.clone(),
+            ))
+        } else {
+            None
+        };
+        if let Some(acc) = s.accounts.get_mut(account_id) {
+            if !acc.is_chatgpt_oauth() {
+                return false;
+            }
+            acc.empty_response_streak = acc.empty_response_streak.saturating_add(1);
+            acc.last_empty_response_at = Some(Utc::now().timestamp());
+            changed = true;
+            if let Some(rescue_at) = rescue_threshold {
+                if acc.empty_response_streak >= rescue_at && acc.routing_override.is_none() {
+                    acc.routing_override = Some(DEFAULT_RISK_ROUTING_OVERRIDE.to_string());
+                    println!(
+                        "[Proxy] 账号 {} 连续 {} 次 {}（疑似风控），已自动启用 us_cr 路由覆盖救援",
+                        acc.name, acc.empty_response_streak, kind_label
+                    );
+                } else if acc.routing_override.is_some() && acc.empty_response_streak >= disable_threshold {
+                    should_switch_away = true;
+                    if acc.text_auto_switch_enabled {
+                        acc.text_auto_switch_enabled = false;
+                        acc.routing_prefs_revision = acc.routing_prefs_revision.saturating_add(1);
+                        println!(
+                            "[Proxy] 账号 {} 启用 us_cr 后仍连续 {} 次 {}，已自动关闭「常规切号」",
+                            acc.name, acc.empty_response_streak, kind_label
+                        );
+                        if let Some((primary, fallback, secret)) = remote_cfg {
+                            remote_sync = Some((primary, fallback, secret, account_id.to_string()));
+                        }
+                    }
+                } else {
+                    println!(
+                        "[Proxy] 账号 {} 观测到 {}（连续 {} 次，疑似风控）",
+                        acc.name, kind_label, acc.empty_response_streak
+                    );
+                }
+            } else if acc.empty_response_streak >= disable_threshold {
+                should_switch_away = true;
+                if acc.text_auto_switch_enabled {
+                    acc.text_auto_switch_enabled = false;
+                    acc.routing_prefs_revision = acc.routing_prefs_revision.saturating_add(1);
+                    println!(
+                        "[Proxy] 账号 {} 连续 {} 次 {}，已自动关闭「常规切号」",
+                        acc.name, acc.empty_response_streak, kind_label
+                    );
+                    if let Some((primary, fallback, secret)) = remote_cfg {
+                        remote_sync = Some((primary, fallback, secret, account_id.to_string()));
+                    }
+                }
+            } else {
+                println!(
+                    "[Proxy] 账号 {} 观测到 {}（连续 {} 次，按账号级 503 冷却）",
+                    acc.name, kind_label, acc.empty_response_streak
+                );
+            }
+            let _ = s.save();
+        }
+    }
+    if changed {
+        if let Some(app) = app_handle {
+            let _ = app.emit("accounts-updated", ());
+        }
+    }
+    if let Some((primary, fallback, secret, aid)) = remote_sync {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Ok(base) = crate::remote_client::resolve_base_url(&primary, &fallback).await {
+                    let _ = crate::remote_client::set_rotation(&base, &secret, &aid, "text", false).await;
+                }
+            });
+        }
+    }
+    should_switch_away
+}
+
+/// 将流内 `server_is_overloaded` / `at capacity` 按账号级短时 503 处理：
+/// 立刻记账、按阶梯短冷却（3m / 10m / 15m）、清掉该号 session affinity 并切到健康号；
+/// 不再自动关闭「常规切号」复选框，避免官方模型高峰期误把全池踢光。
+fn handle_server_overloaded_account(state: &ProxyState, account_id: &str) {
+    if account_id.is_empty() {
+        return;
+    }
+    let _ = record_text_risk_signal(
+        &state.store,
+        Some(&state.app_handle),
+        account_id,
+        RiskSignalKind::ServerOverloaded,
+    );
+    let streak = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| s.accounts.get(account_id).map(|a| a.empty_response_streak))
+        .unwrap_or(1);
+    let cooldown_secs = match streak {
+        0 | 1 => SERVER_OVERLOADED_COOLDOWN_SECS,
+        2 => 10 * 60,
+        _ => 15 * 60,
+    };
+    if let Ok(mut cd) = state.quota_cooldown.lock() {
+        cd.insert(account_id.to_string(), Utc::now().timestamp() + cooldown_secs);
+    }
+    println!(
+        "[Proxy] 账号 {} 触发 server_is_overloaded/capacity（连续 {} 次）：短冷却 {} 分钟并立即切走流量（保留常规切号）",
+        account_id,
+        streak,
+        cooldown_secs / 60
+    );
+    switch_away_from_risk_account(state, account_id);
+}
+
+/// 当被判风控的账号正好是当前激活号时，立即把该号从 session affinity 移除并自动切到下一个健康的常规切号候选。
+fn switch_away_from_risk_account(state: &ProxyState, flagged_id: &str) {
+    state.session_affinity.invalidate_account(flagged_id);
+    let is_current = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| s.current.clone())
+        .as_deref()
+        == Some(flagged_id);
+    if !is_current {
+        return;
+    }
+    if let PickResult::Found { id, .. } = pick_next_account(state) {
+        if id != flagged_id {
+            match do_switch(state, &id, SwitchReason::EmptyResponses) {
+                Ok(()) => println!(
+                    "[Proxy] 风控号 {} 已从当前账号自动切走 → {}",
+                    flagged_id, id
+                ),
+                Err(e) => eprintln!("[Proxy] 风控号自动切走失败: {}", e),
+            }
+        }
+    }
+}
+
+fn clear_text_empty_response(
+    store: &Arc<Mutex<AccountStore>>,
+    app_handle: Option<&tauri::AppHandle>,
+    account_id: &str,
+) {
+    if account_id.is_empty() {
+        return;
+    }
+    let mut changed = false;
+    let mut remote_sync: Option<(String, String, String, String, Option<String>)> = None;
+    if let Ok(mut s) = store.lock() {
+        let remote_cfg = if s.settings.remote_mode == "client" && !s.settings.remote_shared_secret.is_empty() {
+            Some((
+                s.settings.remote_server_url.clone(),
+                s.settings.remote_server_url_fallback.clone(),
+                s.settings.remote_shared_secret.clone(),
+            ))
+        } else {
+            None
+        };
+        if let Some(acc) = s.accounts.get_mut(account_id) {
+            if acc.empty_response_streak > 0 || acc.last_empty_response_at.is_some() {
+                let promoted_rescue = acc.is_chatgpt_oauth()
+                    && acc.empty_response_streak >= AUTO_DISABLE_TEXT_EMPTY_STREAK
+                    && acc
+                        .routing_override
+                        .as_deref()
+                        .map(|v| v.trim().is_empty())
+                        .unwrap_or(true);
+                if promoted_rescue {
+                    acc.routing_override = Some(DEFAULT_RISK_ROUTING_OVERRIDE.to_string());
+                }
+                acc.empty_response_streak = 0;
+                acc.last_empty_response_at = None;
+                let override_val = acc.routing_override.clone();
+                changed = true;
+                if promoted_rescue {
+                    println!(
+                        "[Proxy] 账号 {} 在 {} 救援下收到正常回复，已自动清除空响应风控标记并固化救援路由",
+                        acc.name, DEFAULT_RISK_ROUTING_OVERRIDE
+                    );
+                } else {
+                    println!("[Proxy] 账号 {} 收到正常回复，已自动清除空响应风控标记", acc.name);
+                }
+                if let Some((primary, fallback, secret)) = remote_cfg {
+                    remote_sync = Some((primary, fallback, secret, account_id.to_string(), override_val));
+                }
+                let _ = s.save();
+            }
+        }
+    }
+    if changed {
+        if let Some(app) = app_handle {
+            let _ = app.emit("accounts-updated", ());
+        }
+    }
+    if let Some((primary, fallback, secret, aid, override_val)) = remote_sync {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Ok(base) = crate::remote_client::resolve_base_url(&primary, &fallback).await {
+                    let _ = crate::remote_client::report_risk_state(
+                        &base,
+                        &secret,
+                        &aid,
+                        0,
+                        None,
+                        override_val.as_deref(),
+                    )
+                    .await;
+                }
+            });
+        }
+    }
 }
 
 fn make_turn_state_ctx(
@@ -7097,7 +8228,8 @@ fn build_stream_response_from_parts(
         if matches!(
             name.as_str(),
             "content-length" | "transfer-encoding" | "connection" | "trailer" | "upgrade"
-        ) {
+        ) || is_private_upstream_response_header(name.as_str())
+        {
             continue;
         }
         if let Ok(hn) = HeaderName::from_bytes(name.as_str().as_bytes()) {
@@ -7134,22 +8266,68 @@ fn build_stream_response_from_parts(
     }
     let buf_clone = usage_buf.clone();
     let tracker_clone = tracker.clone();
-    // 仅 200 + SSE 才嗅探审查事件，其他状态码（4xx/5xx 错误体）跳过。
+    // 仅 200 + SSE 才嗅探审查事件；注意 OpenAI `/backend-api/codex/responses` 实测常返回
+    // `HTTP 200` + `transfer-encoding: chunked` 但**缺失 `Content-Type` 头**，
+    // 因此 `sse_error_sniff_enabled` 只要 status == 200 且非二进制媒体类型就启用，
+    // 否则 `is_sse_server_overloaded` / `is_silent_empty_sse_response` 会全部被跳过！
+    let content_type_lower = headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_lowercase());
     let moderation_sniff_enabled = status == reqwest::StatusCode::OK
-        && headers
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.to_lowercase().contains("event-stream"))
+        && content_type_lower
+            .as_deref()
+            .map(|v| v.contains("event-stream"))
+            .unwrap_or(false);
+    let sse_error_sniff_enabled = status == reqwest::StatusCode::OK
+        && !content_type_lower
+            .as_deref()
+            .map(|v| {
+                v.starts_with("image/")
+                    || v.starts_with("audio/")
+                    || v.starts_with("video/")
+                    || v.contains("octet-stream")
+            })
             .unwrap_or(false);
     let moderation_dumped = Arc::new(AtomicBool::new(false));
     let moderation_dumped_clone = moderation_dumped.clone();
     let moderation_buf_clone = usage_buf.clone();
+    let overloaded_handled = Arc::new(AtomicBool::new(false));
+    let overloaded_handled_chunk = overloaded_handled.clone();
+    let overloaded_handled_end = overloaded_handled.clone();
+    let saw_output = Arc::new(AtomicBool::new(false));
+    let saw_output_chunk = saw_output.clone();
+    let affinity_chunk = affinity_ctx.clone();
     // 命中后如果 prefix 里就有关键词，开流瞬间就 dump 一次（不等首个 chunk）
-    if moderation_sniff_enabled && !prefix.is_empty() {
-        let prefix_lower = String::from_utf8_lossy(&prefix).to_lowercase();
-        if let Some(kw) = moderation_sniff_hit(&prefix_lower) {
-            if !moderation_dumped.swap(true, Ordering::Relaxed) {
-                dump_moderation_sample(usage_buf.clone(), kw);
+    if (moderation_sniff_enabled || sse_error_sniff_enabled) && !prefix.is_empty() {
+        let prefix_lossy = String::from_utf8_lossy(&prefix);
+        if prefix_lossy.contains("response.completed") || prefix_lossy.contains("response.output_text.delta") {
+            saw_output.store(true, Ordering::Relaxed);
+        }
+        if moderation_sniff_enabled {
+            let prefix_lower = prefix_lossy.to_lowercase();
+            if let Some(kw) = moderation_sniff_hit(&prefix_lower) {
+                if !moderation_dumped.swap(true, Ordering::Relaxed) {
+                    dump_moderation_sample(usage_buf.clone(), kw);
+                }
+            }
+        }
+        if sse_error_sniff_enabled
+            && !saw_output.load(Ordering::Relaxed)
+            && is_sse_server_overloaded(&prefix)
+            && !overloaded_handled.swap(true, Ordering::Relaxed)
+        {
+            if let Some(ctx) = &affinity_ctx {
+                if let Some(ps) = &ctx.proxy_state {
+                    handle_server_overloaded_account(ps, &ctx.account_id);
+                } else {
+                    record_text_risk_signal(
+                        &ctx.store,
+                        ctx.app_handle.as_ref(),
+                        &ctx.account_id,
+                        RiskSignalKind::ServerOverloaded,
+                    );
+                }
             }
         }
     }
@@ -7175,7 +8353,7 @@ fn build_stream_response_from_parts(
             affinity_ctx
                 .as_ref()
                 .map(|ctx| SseStreamDiagnostic {
-                    session_key: ctx.session_key.clone(),
+                    session_key: ctx.session_key.clone().unwrap_or_default(),
                     initial_account_id: ctx.account_id.clone(),
                 })
                 .unwrap_or_default(),
@@ -7191,13 +8369,42 @@ fn build_stream_response_from_parts(
                 // 审查嗅探：每条 SSE 流第一次命中即异步 dump 整段 buf。
                 // 扫描窗口 = 新 chunk + 16KB 尾巴（防关键词跨 chunk 切断），
                 // 避免对整段缓冲做 O(n²) 重扫。
-                if moderation_sniff_enabled && !moderation_dumped_clone.load(Ordering::Relaxed) {
+                if moderation_sniff_enabled || sse_error_sniff_enabled {
                     let tail_overlap = 16 * 1024;
                     let scan_start = buf.len().saturating_sub(bytes.len() + tail_overlap);
-                    let window_lower = String::from_utf8_lossy(&buf[scan_start..]).to_lowercase();
-                    if let Some(kw) = moderation_sniff_hit(&window_lower) {
-                        if !moderation_dumped_clone.swap(true, Ordering::Relaxed) {
-                            dump_moderation_sample(moderation_buf_clone.clone(), kw);
+                    let window_slice = &buf[scan_start..];
+                    if moderation_sniff_enabled && !moderation_dumped_clone.load(Ordering::Relaxed) {
+                        let window_lower = String::from_utf8_lossy(window_slice).to_lowercase();
+                        if let Some(kw) = moderation_sniff_hit(&window_lower) {
+                            if !moderation_dumped_clone.swap(true, Ordering::Relaxed) {
+                                dump_moderation_sample(moderation_buf_clone.clone(), kw);
+                            }
+                        }
+                    }
+                    // 实时在 chunk 到达时检测流内过载/满载：Codex CLI 收到 event: error 后会
+                    // 立刻主动断开连接，若只放在 end_signal 里会在流被 drop 时永远不执行。
+                    if sse_error_sniff_enabled && !overloaded_handled_chunk.load(Ordering::Relaxed) {
+                        let window_str = String::from_utf8_lossy(window_slice);
+                        if window_str.contains("response.completed")
+                            || window_str.contains("response.output_text.delta")
+                        {
+                            saw_output_chunk.store(true, Ordering::Relaxed);
+                        } else if !saw_output_chunk.load(Ordering::Relaxed)
+                            && is_sse_server_overloaded(window_slice)
+                            && !overloaded_handled_chunk.swap(true, Ordering::Relaxed)
+                        {
+                            if let Some(ctx) = &affinity_chunk {
+                                if let Some(ps) = &ctx.proxy_state {
+                                    handle_server_overloaded_account(ps, &ctx.account_id);
+                                } else {
+                                    record_text_risk_signal(
+                                        &ctx.store,
+                                        ctx.app_handle.as_ref(),
+                                        &ctx.account_id,
+                                        RiskSignalKind::ServerOverloaded,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -7232,24 +8439,46 @@ fn build_stream_response_from_parts(
                         usage.model,
                         if account_id_for_record.is_empty() { "?" } else { &account_id_for_record }
                     );
-                    // 每个 response.completed 都记 affinity binding，不要求 cache 命中
-                    // —— 首轮必然 cold cache，要等到第二轮才看见命中，期间 session 可能
-                    // 已经被切走了。详见 session_affinity::record_cache_hit 注释。
                     if let Some(ctx) = &affinity_clone {
-                        ctx.affinity.record_cache_hit(
-                            &ctx.session_key,
-                            &ctx.account_id,
-                            usage.cached_input_tokens,
-                        );
+                        if usage.output_tokens > 0 {
+                            clear_text_empty_response(&ctx.store, ctx.app_handle.as_ref(), &ctx.account_id);
+                        }
+                        if let Some(sk) = ctx.session_key.as_deref() {
+                            ctx.affinity.record_cache_hit(
+                                sk,
+                                &ctx.account_id,
+                                usage.cached_input_tokens,
+                            );
+                        }
                     }
                     let session_key_for_record = affinity_clone
                         .as_ref()
-                        .map(|c| c.session_key.clone())
+                        .and_then(|c| c.session_key.clone())
                         .unwrap_or_default();
                     usage.account_id = account_id_for_record;
                     usage.session_key = session_key_for_record;
                     if let Some(tracker) = tracker_clone {
                         tracker.record(usage);
+                    }
+                } else if sse_error_sniff_enabled && is_silent_empty_sse_response(&buf) {
+                    if let Some(ctx) = &affinity_clone {
+                        if record_text_risk_signal(&ctx.store, ctx.app_handle.as_ref(), &ctx.account_id, RiskSignalKind::SilentEmpty) {
+                            if let Some(ps) = &ctx.proxy_state {
+                                switch_away_from_risk_account(ps, &ctx.account_id);
+                            }
+                        }
+                    }
+                } else if sse_error_sniff_enabled
+                    && !overloaded_handled_end.load(Ordering::Relaxed)
+                    && is_sse_server_overloaded(&buf)
+                    && !overloaded_handled_end.swap(true, Ordering::Relaxed)
+                {
+                    if let Some(ctx) = &affinity_clone {
+                        if let Some(ps) = &ctx.proxy_state {
+                            handle_server_overloaded_account(ps, &ctx.account_id);
+                        } else {
+                            record_text_risk_signal(&ctx.store, ctx.app_handle.as_ref(), &ctx.account_id, RiskSignalKind::ServerOverloaded);
+                        }
                     }
                 }
             }
@@ -7288,6 +8517,9 @@ async fn handle_websocket(
     state: Arc<ProxyState>,
     mut req: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, Infallible> {
+    if let Some(resp) = text_pool_all_disabled_response(&state) {
+        return Ok(resp);
+    }
     let reserve_requested = routing_hint_model(req.headers()).as_deref().is_some_and(|model| {
         model.eq_ignore_ascii_case("gpt-reserve") || model.eq_ignore_ascii_case("gpt-5.6-luna")
     });
@@ -7458,6 +8690,15 @@ async fn handle_websocket(
     }
 
     let mut socket_account_id = account_store_id_for_token(&state, &token);
+    if is_chatgpt {
+        if let Some((id, spread_token)) = ws_spread_account(&state, req.headers()) {
+            if socket_account_id.as_deref() != Some(id.as_str()) {
+                println!("[Proxy] WS session → {}", id);
+                token = spread_token;
+                socket_account_id = Some(id);
+            }
+        }
+    }
 
     let path = req
         .uri()
@@ -7520,13 +8761,19 @@ async fn handle_websocket(
         &token,
         chatgpt_account_id.as_deref(),
     );
+    apply_ws_routing_override(&state, &token, upstream_req.headers_mut());
+    unify_client_identity_headers(upstream_req.headers_mut(), &client_identity(&state));
 
     // 3. 连接上游 WebSocket（认证失败时自动切号重连）
-    let connect_result = tokio_tungstenite::connect_async(upstream_req).await;
+    let connect_result = connect_ws_for_account(&state, socket_account_id.as_deref(), upstream_req).await;
 
     let (upstream_ws, upstream_handshake_resp) = match connect_result {
         Ok(conn) => conn,
         Err(e) => {
+            crate::concurrency::log_note("ws_handshake_error", serde_json::json!({
+                "account": socket_account_id,
+                "error": e.to_string().chars().take(300).collect::<String>(),
+            }));
             let err_lower = e.to_string().to_lowercase();
             let is_auth_err = err_lower.contains("401")
                 || err_lower.contains("403")
@@ -7579,6 +8826,8 @@ async fn handle_websocket(
                     tok,
                     chatgpt_account_id.as_deref(),
                 );
+                apply_ws_routing_override(&state, tok, r.headers_mut());
+                unify_client_identity_headers(r.headers_mut(), &client_identity(&state));
                 Some(r)
             };
 
@@ -7628,9 +8877,13 @@ async fn handle_websocket(
                             &cur_token,
                             chatgpt_account_id.as_deref(),
                         );
-                        if let Ok(c) = tokio_tungstenite::connect_async(r).await {
+                        apply_ws_routing_override(&state, &cur_token, r.headers_mut());
+                        unify_client_identity_headers(r.headers_mut(), &client_identity(&state));
+                        let cur_aid = account_store_id_for_token(&state, &cur_token);
+                        if let Ok(c) = connect_ws_for_account(&state, cur_aid.as_deref(), r).await {
                             println!("[Proxy] 容量满同号 retry 第 {} 次成功", attempt);
-                            socket_account_id = account_store_id_for_token(&state, &cur_token);
+                            crate::concurrency::log_note("ws_handshake_retry", serde_json::json!({"result": "same_account_ok", "attempt": attempt}));
+                            socket_account_id = cur_aid;
                             same_account_retry = Some(c);
                             break;
                         }
@@ -7641,6 +8894,7 @@ async fn handle_websocket(
                 } else {
                     // 容量满是上游全局问题，切号也撞同样错且烧账号 → 不切号，直接报错让 codex 重连
                     println!("[Proxy] 容量满同号 retry 三次都失败，不切号，返回错误");
+                    crate::concurrency::log_note("ws_handshake_retry", serde_json::json!({"result": "same_account_failed", "attempts": 3}));
                     return Ok(error_response(
                         StatusCode::BAD_GATEWAY,
                         "上游容量满，已同号重试无果",
@@ -7670,9 +8924,10 @@ async fn handle_websocket(
                     else {
                         continue;
                     };
-                    match tokio_tungstenite::connect_async(r).await {
+                    match connect_ws_for_account(&state, Some(id.as_str()), r).await {
                         Ok(c) => {
                             println!("[Proxy] WebSocket 切号重连成功（{}）", id);
+                            crate::concurrency::log_note("ws_handshake_retry", serde_json::json!({"result": "switched_ok", "account": id}));
                             socket_account_id = Some(id.clone());
                             retry_conn = Some(c);
                             break;
@@ -7684,6 +8939,7 @@ async fn handle_websocket(
                             if e2_is_limit {
                                 // 这个号也确实满了 → 标耗尽，换下一个
                                 println!("[Proxy] 切到 {} 仍 per-account 限额，标耗尽换下一个", id);
+                                crate::concurrency::log_note("ws_handshake_retry", serde_json::json!({"result": "switched_still_limited", "account": id}));
                                 mark_account_quota_depleted(&state, &id);
                                 continue;
                             }
@@ -7714,10 +8970,11 @@ async fn handle_websocket(
                 match silent_refresh_current(&state).await {
                     SilentRefreshOutcome::Refreshed(new_tok) => {
                         let new_chatgpt = new_tok.starts_with("eyJ");
+                        let new_aid = account_store_id_for_token(&state, &new_tok);
                         match make_upstream_req(&new_tok, new_chatgpt, relay_base_url.as_deref()) {
-                            Some(r) => match tokio_tungstenite::connect_async(r).await {
+                            Some(r) => match connect_ws_for_account(&state, new_aid.as_deref(), r).await {
                                 Ok(c) => {
-                                    socket_account_id = account_store_id_for_token(&state, &new_tok);
+                                    socket_account_id = new_aid;
                                     c
                                 },
                                 Err(e2) => {
@@ -7812,7 +9069,8 @@ async fn handle_websocket(
                 | "sec-websocket-extensions"
                 | "content-length"
                 | "transfer-encoding"
-        ) {
+        ) || is_private_upstream_response_header(&lower)
+        {
             continue;
         }
         if let Ok(hn) = HeaderName::from_bytes(name.as_str().as_bytes()) {
@@ -7826,6 +9084,9 @@ async fn handle_websocket(
 
     // 7. 后台任务：upgrade 完成后双向桥接
     let disconnect = state.ws_disconnect.clone();
+    let ws_tag = crate::concurrency::current_tag().unwrap_or_default();
+    let ws_account = socket_account_id.clone();
+    let ws_meta = concurrency_account_meta(&state, ws_account.as_deref());
     tokio::spawn(async move {
         match on_upgrade.await {
             Ok(upgraded) => {
@@ -7854,7 +9115,14 @@ async fn handle_websocket(
                     println!("[Proxy] 已注入切号通知到 WebSocket");
                 }
 
-                bridge_websockets(client_ws, upstream_ws, disconnect, state, socket_account_id).await;
+                crate::concurrency::ws_scope(
+                    ws_tag,
+                    "ws",
+                    ws_account,
+                    ws_meta,
+                    bridge_websockets(client_ws, upstream_ws, disconnect, state, socket_account_id),
+                )
+                .await;
                 println!("[Proxy] WebSocket 连接已关闭");
             }
             Err(e) => eprintln!("[Proxy] WebSocket upgrade 失败: {}", e),
@@ -8190,6 +9458,11 @@ struct WsOverloadRetry {
     generation: u64,
     attempts: usize,
     produced_output: bool,
+    /// 已经下发了真正的内容（文本/参数增量或完成的条目）。只收到 `output_item.added`
+    /// 这类开头事件时为 false：此时关 WS 让客户端重来，不会重复输出或重复执行工具。
+    content_started: bool,
+    /// 关掉代理自己的同号重发（新版 Codex 能识别过载帧并自行重试，再重发只会翻倍请求量）。
+    resend_disabled: bool,
 }
 
 impl WsOverloadRetry {
@@ -8199,6 +9472,7 @@ impl WsOverloadRetry {
             self.generation += 1;
             self.attempts = 0;
             self.produced_output = false;
+            self.content_started = false;
         }
     }
 
@@ -8208,15 +9482,23 @@ impl WsOverloadRetry {
             !kind.starts_with("codex.")
                 && !matches!(
                     kind.as_str(),
-                    "response.created" | "response.in_progress" | "response.failed" | "error"
+                    // response.metadata：上游在过载拒绝前也会先发（12-03 实测顺序
+                    // created → in_progress → metadata → error → failed），不是内容。
+                    "response.created" | "response.in_progress" | "response.metadata"
+                        | "response.failed" | "error"
                 )
         });
         self.produced_output |= produced;
+        self.content_started |= ws_event_type(msg).is_some_and(|kind| {
+            kind.ends_with(".delta")
+                || kind.ends_with(".done")
+                || kind == "response.completed"
+        });
         produced
     }
 
     fn next_retry(&mut self) -> Option<(std::time::Duration, u64, tungstenite::Message)> {
-        if self.produced_output {
+        if self.produced_output || self.resend_disabled {
             return None;
         }
         let secs = *WS_OVERLOAD_BACKOFF_SECS.get(self.attempts)?;
@@ -8313,7 +9595,12 @@ async fn bridge_websockets<S1, S2>(
     let c2u_count_b = c2u_count.clone();
     let u2c_count_b = u2c_count.clone();
 
-    let overload_retry = Mutex::new(WsOverloadRetry::default());
+    let overload_retry = Mutex::new(WsOverloadRetry {
+        resend_disabled: state.store.lock().is_ok_and(|s| !s.settings.ws_overload_resend),
+        ..WsOverloadRetry::default()
+    });
+    let throttle_account_id = socket_account_id.clone();
+    let ws_identity = client_identity(&state);
 
     // GPT/原生模型：把为识别模型缓冲的所有帧原样、按顺序送入旧上游。
     while let Some(buffered_message) = pending.pop_front() {
@@ -8321,6 +9608,12 @@ async fn bridge_websockets<S1, S2>(
             Ok(message) if !message.is_close() => {
                 c2u_count_b.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let tungstenite::Message::Text(ref text) = message {
+                    if let Some((model, session)) = crate::concurrency::ws_create_info(text) {
+                        crate::concurrency::ws_turn_begin(Some(&model), session.as_deref());
+                        if let Some(id) = socket_account_id.as_deref() {
+                            throttle_account(&state, id).await;
+                        }
+                    }
                     if request_is_spark_model(text.as_bytes()) {
                         ws_is_spark_w.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -8336,6 +9629,7 @@ async fn bridge_websockets<S1, S2>(
                         }
                     }
                 }
+                let message = unify_ws_frame(message, &ws_identity);
                 if let Ok(mut retry) = overload_retry.lock() {
                     retry.on_client_message(&message);
                 }
@@ -8372,6 +9666,12 @@ async fn bridge_websockets<S1, S2>(
                     }
                     // 嗅探 client→upstream 的 JSON 文本，提取 session_key（首次命中即固定）
                     if let tungstenite::Message::Text(ref t) = msg {
+                        if let Some((model, session)) = crate::concurrency::ws_create_info(t) {
+                            crate::concurrency::ws_turn_begin(Some(&model), session.as_deref());
+                            if let Some(id) = throttle_account_id.as_deref() {
+                                throttle_account(&state, id).await;
+                            }
+                        }
                         // 标记 Spark 模型会话：它的 429 不该触发切号（见 request_is_spark_model）
                         if !ws_is_spark_w.load(std::sync::atomic::Ordering::Relaxed)
                             && request_is_spark_model(t.as_bytes())
@@ -8399,6 +9699,7 @@ async fn bridge_websockets<S1, S2>(
                             }
                         }
                     }
+                    let msg = unify_ws_frame(msg, &ws_identity);
                     if let Ok(mut retry) = overload_retry.lock() {
                         retry.on_client_message(&msg);
                     }
@@ -8436,10 +9737,14 @@ async fn bridge_websockets<S1, S2>(
         // 用户看到的回答会比真实截止 + 几句，但 **codex 不再重发**。
         let mut response_id: Option<String> = None;
         let mut saw_completed = false;
+        let mut saw_any_output = false;
         let mut has_function_call = false;
         let mut forwarded_terminal_error = false;
         // 已触发重发、但还没等到新产出时暂存的过载错误；上游若就此断开要补给 client。
         let mut held_overload: Option<tungstenite::Message> = None;
+        // 代理刚重发过：原响应随后还会补一条 response.failed（同一次过载拒绝的收尾），
+        // 不能把它当成新的终止信号透传并关 WS，否则重发白做（12-03 实测）。
+        let mut skip_trailing_failed = false;
         while let Some(msg) = upstream_read.next().await {
             match msg {
                 Ok(msg) => {
@@ -8452,6 +9757,7 @@ async fn bridge_websockets<S1, S2>(
                     }
                     // 提取 response 状态：仅扫描 Text 帧关键事件
                     if let tungstenite::Message::Text(ref t) = msg {
+                        crate::concurrency::ws_upstream_text(t);
                         if response_id.is_none() && t.contains("\"response.created\"") {
                             // 从 JSON 抽 response.id，失败也不影响主流程
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
@@ -8466,6 +9772,15 @@ async fn bridge_websockets<S1, S2>(
                         }
                         if t.contains("\"response.completed\"") {
                             saw_completed = true;
+                        }
+                        if !saw_any_output
+                            && (t.contains("\"response.output_text.delta\"")
+                                || t.contains("\"response.function_call_arguments.delta\"")
+                                || t.contains("\"response.custom_tool_call_input.delta\"")
+                                || t.contains("\"response.reasoning_summary_text.delta\"")
+                                || t.contains("\"response.output_item.done\""))
+                        {
+                            saw_any_output = true;
                         }
                         // tool/function call 进行中：不能合成 completed（codex 等 tool 输出）
                         if !has_function_call
@@ -8498,8 +9813,28 @@ async fn bridge_websockets<S1, S2>(
                     {
                         held_overload = None;
                     }
+                    // "Codex is at capacity"（turn_rate_limit_exceeded）：本轮还没产出时换号，
+                    // 静默关 WS 让客户端重连到新号；已产出则照常透传，避免重复输出。
+                    if is_turn_rate_limit(&msg)
+                        && overload_retry.lock().is_ok_and(|r| !r.content_started)
+                    {
+                        switch_on_turn_rate_limit(&state_clone, socket_account_id.as_deref());
+                        crate::concurrency::note_current("proxy_switch", "turn_rate_limit_switch");
+                        held_overload = None;
+                        let _ = client_write.send(tungstenite::Message::Close(None)).await;
+                        break;
+                    }
                     if detect_ws_rate_limit(&msg) {
                         let is_capacity_only = ws_is_global_capacity_only(&msg);
+                        if is_capacity_only
+                            && skip_trailing_failed
+                            && ws_event_type(&msg).as_deref() == Some("response.failed")
+                        {
+                            skip_trailing_failed = false;
+                            println!("[Proxy] WS 过载：跳过原响应的 response.failed 收尾，等待重发结果");
+                            continue;
+                        }
+                        skip_trailing_failed = false;
                         if is_capacity_only {
                             let next = overload_retry
                                 .lock()
@@ -8519,8 +9854,19 @@ async fn bridge_websockets<S1, S2>(
                                     held_overload = None;
                                     continue;
                                 }
+                                let resend_info = match &request {
+                                    tungstenite::Message::Text(t) => crate::concurrency::ws_create_info(t),
+                                    _ => None,
+                                };
                                 match upstream_write.lock().await.send(request).await {
                                     Ok(()) => {
+                                        // 代理自己重发（客户端不知道）：记成新的一次尝试并标注。
+                                        let (model, session) = resend_info.unwrap_or_default();
+                                        crate::concurrency::ws_turn_begin(Some(&model), session.as_deref());
+                                        crate::concurrency::note_current("proxy_retry", &format!("ws_overload_resend_after_{}s", delay.as_secs()));
+                                        // 只有 error 帧触发的重发才会有随后的 response.failed 收尾。
+                                        skip_trailing_failed =
+                                            ws_event_type(&msg).as_deref() == Some("error");
                                         held_overload = Some(msg);
                                         continue;
                                     }
@@ -8528,9 +9874,18 @@ async fn bridge_websockets<S1, S2>(
                                 }
                             }
                             held_overload = None;
+                            if let Ok(r) = overload_retry.lock() {
+                                println!(
+                                    "[Proxy] WS 过载未重发：event={:?} produced_output={} attempts={} resend_disabled={}",
+                                    ws_event_type(&msg), r.produced_output, r.attempts, r.resend_disabled
+                                );
+                            }
                             println!(
-                                "[Proxy] WebSocket 上游容量满（全局过载），原样透传错误后关 WS，不切号"
+                                "[Proxy] WebSocket 上游触发 server_is_overloaded（按账号级 503 处理）：冷却并切走当前号，透传错误帧后关闭 WS 以便重连到健康号"
                             );
+                            if let Some(aid) = socket_account_id.as_deref() {
+                                handle_server_overloaded_account(&state_clone, aid);
+                            }
                             // `remote_compaction_v2` 依赖原始 error.code 判断这是可重试的上游
                             // 过载。必须先发 error frame，再发 Close；不能静默截断。
                             if let Err(e) = client_write.send(msg).await {
@@ -8601,6 +9956,9 @@ async fn bridge_websockets<S1, S2>(
                                     usage.model,
                                     if cur_id.is_empty() { "?" } else { &cur_id }
                                 );
+                                if usage.output_tokens > 0 && !cur_id.is_empty() {
+                                    clear_text_empty_response(&state_clone.store, Some(&state_clone.app_handle), &cur_id);
+                                }
                                 // WS 路径也一样：每次 response.completed 就记 binding，
                                 // 不要求 cache 命中（详见 session_affinity::record_cache_hit）。
                                 let sk_for_record = ws_session_key_r
@@ -8709,9 +10067,16 @@ async fn bridge_websockets<S1, S2>(
         } else if forwarded_terminal_error {
             println!("[Proxy] WS bridge: 已透传上游 terminal error，不合成 response.completed");
         } else if !saw_completed {
+            if !saw_any_output && response_id.is_some() && frames > 0 {
+                if let Some(aid) = socket_account_id.as_deref() {
+                    if record_text_risk_signal(&state_clone.store, Some(&state_clone.app_handle), aid, RiskSignalKind::SilentEmpty) {
+                        switch_away_from_risk_account(&state_clone, aid);
+                    }
+                }
+            }
             println!(
-                "[Proxy] WS bridge: upstream 中途断（u→c={} 帧 has_fn_call={} → 不合成，codex 会 retry）",
-                frames, has_function_call
+                "[Proxy] WS bridge: upstream 中途断（u→c={} 帧 has_fn_call={} saw_output={} → 不合成，codex 会 retry）",
+                frames, has_function_call, saw_any_output
             );
         }
     };
@@ -9919,6 +11284,47 @@ fn relay_compaction_unavailable_response() -> Response<ProxyBody> {
         .unwrap_or_else(|_| error_response(StatusCode::TOO_MANY_REQUESTS, "compaction unavailable"))
 }
 
+/// 当所有 ChatGPT OAuth 账号都关闭了「常规切号」（`text_auto_switch_enabled == false`）时，
+/// 拦截普通文本请求在本软件内直接返回 503，不把任何请求发往 OpenAI 上游。
+/// - 只要至少有 1 个 ChatGPT OAuth 账号开启了常规切号，就放行。
+/// - 当前激活账号为 Relay / OpenAI Key 时不受此开关限制。
+fn text_pool_all_disabled(store: &AccountStore) -> bool {
+    if let Some(current_id) = store.current.as_deref() {
+        if let Some(acc) = store.accounts.get(current_id) {
+            if !acc.is_chatgpt_oauth() {
+                return false;
+            }
+        }
+    }
+    let mut has_chatgpt = false;
+    for acc in store.accounts.values() {
+        if acc.is_chatgpt_oauth() {
+            has_chatgpt = true;
+            if acc.text_auto_switch_enabled {
+                return false;
+            }
+        }
+    }
+    has_chatgpt
+}
+
+fn text_pool_all_disabled_response(state: &ProxyState) -> Option<Response<ProxyBody>> {
+    let blocked = state
+        .store
+        .lock()
+        .map(|s| text_pool_all_disabled(&s))
+        .unwrap_or(false);
+    if blocked {
+        println!("[Proxy] 所有 ChatGPT 账号均未开启常规切号，文本请求已在本地拦截（返回 503 无可用账号）");
+        Some(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "[Codex Switcher] 所有账号均未开启常规切号，当前无可用文本账号（请求已在本地拦截）。",
+        ))
+    } else {
+        None
+    }
+}
+
 fn error_response(status: StatusCode, message: &str) -> Response<ProxyBody> {
     let body = serde_json::json!({
         "error": {
@@ -9943,6 +11349,27 @@ fn error_response(status: StatusCode, message: &str) -> Response<ProxyBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_streak_switches_after_threshold_with_global_gap() {
+        let mut s = EmptyStreaks::default();
+        let t0 = 1_000_000;
+        // 中间有一次成功就清零。
+        for _ in 0..EMPTY_SWITCH_THRESHOLD - 1 {
+            assert!(!s.empty("a", t0));
+        }
+        s.ok("a");
+        for _ in 0..EMPTY_SWITCH_THRESHOLD - 1 {
+            assert!(!s.empty("a", t0));
+        }
+        assert!(s.empty("a", t0), "连续到阈值应切号");
+        // 另一个号紧接着也到阈值：在最小间隔内不再切。
+        for _ in 0..EMPTY_SWITCH_THRESHOLD {
+            assert!(!s.empty("b", t0 + 10));
+        }
+        // 过了间隔，下一次空响应就会切。
+        assert!(s.empty("b", t0 + EMPTY_SWITCH_MIN_GAP_SECS));
+    }
 
     #[test]
     fn threshold_switch_respects_active_session_preference() {
@@ -10650,6 +12077,29 @@ mod tests {
     }
 
     #[test]
+    fn empty_response_diagnostics_extract_error_events() {
+        let raw = concat!(
+            "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+            "event: error\ndata: {\"type\":\"error\",\"sequence_number\":3,\"error\":{\"type\":\"invalid_request_error\",\"code\":\"image_too_large\",\"message\":\"bad Bearer abc.def\",\"param\":\"input\"}}\n\n",
+            "event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"overloaded\"}\n\n",
+            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"},\"incomplete_details\":null,\"tools\":[]}}\n\n",
+        );
+        let errs = upstream_error_events(raw, "");
+        assert_eq!(errs.len(), 3);
+        assert_eq!(errs[0]["event"], "error");
+        assert_eq!(errs[0]["code"], "image_too_large");
+        assert_eq!(errs[0]["type"], "invalid_request_error");
+        assert_eq!(errs[0]["param"], "input");
+        assert!(!errs[0]["message"].as_str().unwrap().contains("abc.def"));
+        assert_eq!(errs[1]["code"], "server_error");
+        assert_eq!(errs[1]["message"], "overloaded");
+        assert_eq!(errs[2]["event"], "response.failed");
+        assert_eq!(errs[2]["status"], "failed");
+        assert_eq!(errs[2]["message"], "boom");
+        assert!(upstream_error_events("event: response.created\ndata: {}\n", "").is_empty());
+    }
+
+    #[test]
     fn worker_marker_never_reaches_the_upstream() {
         // 标记是纯本地路由 key。chat 入站自己从零构造出站 header，但 responses
         // 路径共用 build_upstream_headers —— 这里锁住它也不会把标记透传出去。
@@ -11023,7 +12473,7 @@ mod tests {
         assert!(retry.next_retry().is_none());
 
         retry.on_client_message(&text("response.create"));
-        for kind in ["codex.rate_limits", "response.created", "response.in_progress", "error"] {
+        for kind in ["codex.rate_limits", "response.created", "response.in_progress", "response.metadata", "error"] {
             assert!(!retry.on_upstream_message(&text(kind)));
         }
         for secs in WS_OVERLOAD_BACKOFF_SECS {
@@ -11034,6 +12484,83 @@ mod tests {
         retry.on_client_message(&text("response.create"));
         assert!(retry.on_upstream_message(&text("response.output_item.added")));
         assert!(retry.next_retry().is_none());
+    }
+
+    #[test]
+    fn switch_allowed_until_content_starts() {
+        let text = |t: &str| tungstenite::Message::Text(format!(r#"{{"type":"{}"}}"#, t).into());
+        let mut retry = WsOverloadRetry::default();
+        retry.on_client_message(&text("response.create"));
+        for kind in ["codex.rate_limits", "response.created", "response.in_progress", "response.output_item.added"] {
+            retry.on_upstream_message(&text(kind));
+        }
+        assert!(!retry.content_started);
+        retry.on_upstream_message(&text("response.reasoning_summary_text.delta"));
+        assert!(retry.content_started);
+        retry.on_client_message(&text("response.create"));
+        assert!(!retry.content_started);
+    }
+
+    #[test]
+    fn client_identity_rewrites_headers_body_and_os() {
+        let identity = ClientIdentity {
+            installation_id: Some("mini-id".into()),
+            os: Some("Mac OS 15.7.4; arm64".into()),
+            version: None,
+        };
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("x-codex-installation-id", "other-id".parse().unwrap());
+        h.insert(
+            "x-codex-turn-metadata",
+            r#"{"installation_id":"other-id","session_id":"s1"}"#.parse().unwrap(),
+        );
+        h.insert(
+            reqwest::header::USER_AGENT,
+            "codex_exec/0.160.0 (Ubuntu 22.04; x86_64) unknown (codex_exec; 0.160.0)".parse().unwrap(),
+        );
+        unify_client_identity_headers(&mut h, &identity);
+        assert_eq!(h["x-codex-installation-id"], "mini-id");
+        let meta: serde_json::Value =
+            serde_json::from_str(h["x-codex-turn-metadata"].to_str().unwrap()).unwrap();
+        assert_eq!(meta["installation_id"], "mini-id");
+        assert_eq!(meta["session_id"], "s1");
+        assert_eq!(
+            h[reqwest::header::USER_AGENT],
+            "codex_exec/0.160.0 (Mac OS 15.7.4; arm64) unknown (codex_exec; 0.160.0)"
+        );
+        let versioned = ClientIdentity { version: Some("0.173.0".into()), ..identity.clone() };
+        unify_client_identity_headers(&mut h, &versioned);
+        assert_eq!(
+            h[reqwest::header::USER_AGENT],
+            "codex_exec/0.173.0 (Mac OS 15.7.4; arm64) unknown (codex_exec; 0.173.0)"
+        );
+        assert!(rewrite_user_agent_version("Codex Desktop/0.171.0 (Mac OS 15.7.4; arm64)", "0.173.0").is_none());
+        let body = r#"{"type":"response.create","client_metadata":{"x-codex-installation-id":"other-id"},"input":[]}"#;
+        let out = unify_client_identity_body(body, &identity).unwrap();
+        assert!(out.contains(r#""x-codex-installation-id":"mini-id""#));
+        assert!(!out.contains("other-id"));
+        assert!(unify_client_identity_body(&out, &identity).is_none());
+        assert!(unify_client_identity_body(body, &ClientIdentity::default()).is_none());
+    }
+
+    #[test]
+    fn turn_rate_limit_frame_is_detected() {
+        let hit = tungstenite::Message::Text(
+            r#"{"type":"error","error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}}"#.into(),
+        );
+        assert!(is_turn_rate_limit(&hit));
+        let failed = tungstenite::Message::Text(
+            r#"{"type":"response.failed","response":{"error":{"code":"turn_rate_limit_exceeded","message":"Codex is at capacity"}}}"#.into(),
+        );
+        assert!(is_turn_rate_limit(&failed));
+        let overload = tungstenite::Message::Text(
+            r#"{"type":"error","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded."}}"#.into(),
+        );
+        assert!(!is_turn_rate_limit(&overload));
+        let prompt_echo = tungstenite::Message::Text(
+            r#"{"type":"response.output_text.delta","delta":"turn_rate_limit_exceeded"}"#.into(),
+        );
+        assert!(!is_turn_rate_limit(&prompt_echo));
     }
 
     #[test]
@@ -11079,5 +12606,162 @@ mod tests {
             &gemini_model
         ));
         assert!(!crate::antigravity::models::is_public_model_id(&gpt_model));
+    }
+
+    #[test]
+    fn text_pool_all_disabled_blocks_only_when_every_chatgpt_account_opts_out() {
+        let make = |id: &str, kind: &str, text_on: bool| {
+            serde_json::json!({
+                "id": id,
+                "name": id,
+                "auth_json": {"tokens": {"access_token": "eyJ.test"}},
+                "created_at": chrono::Utc::now(),
+                "kind": kind,
+                "text_auto_switch_enabled": text_on,
+                "image_auto_switch_enabled": true
+            })
+        };
+        let mut store: AccountStore = serde_json::from_value(serde_json::json!({
+            "accounts": {
+                "a": make("a", "chatgpt_oauth", false),
+                "b": make("b", "chatgpt_oauth", false),
+                "relay": make("relay", "relay", true)
+            },
+            "current": "a",
+            "version": 1
+        }))
+        .unwrap();
+        assert!(text_pool_all_disabled(&store));
+
+        // Active Relay account is not blocked by ChatGPT text_auto_switch_enabled.
+        store.current = Some("relay".to_string());
+        assert!(!text_pool_all_disabled(&store));
+
+        // Turning on even one ChatGPT account allows text requests again.
+        store.current = Some("a".to_string());
+        store.accounts.get_mut("b").unwrap().text_auto_switch_enabled = true;
+        assert!(!text_pool_all_disabled(&store));
+    }
+
+    #[test]
+    fn silent_empty_sse_detection_and_auto_disable_text_rotation() {
+        let created_only = b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n";
+        let with_completed = b"event: response.created\ndata: {\"type\":\"response.created\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\"}\n\n";
+        let with_error = b"event: response.created\ndata: {\"type\":\"response.created\"}\n\nevent: error\ndata: {\"type\":\"error\",\"code\":\"server_is_overloaded\"}\n\n";
+        let with_capacity = b"event: response.created\ndata: {\"type\":\"response.created\"}\n\nevent: error\ndata: {\"type\":\"error\",\"message\":\"Selected model is at capacity. Please try a different model.\"}\n\n";
+        let with_delta = b"event: response.created\ndata: {\"type\":\"response.created\"}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
+        assert!(is_silent_empty_sse_response(created_only));
+        assert!(!is_silent_empty_sse_response(with_completed));
+        assert!(!is_silent_empty_sse_response(with_error));
+        assert!(!is_silent_empty_sse_response(with_capacity));
+        assert!(!is_silent_empty_sse_response(with_delta));
+        assert!(is_sse_server_overloaded(with_error));
+        assert!(is_sse_server_overloaded(with_capacity));
+        assert!(!is_sse_server_overloaded(with_completed));
+
+        let store: AccountStore = serde_json::from_value(serde_json::json!({
+            "accounts": {
+                "a": {
+                    "id": "a",
+                    "name": "a@example.com",
+                    "auth_json": {"tokens": {"access_token": "eyJ.test"}},
+                    "created_at": chrono::Utc::now(),
+                    "kind": "chatgpt_oauth",
+                    "text_auto_switch_enabled": true,
+                    "image_auto_switch_enabled": true
+                }
+            },
+            "current": "a",
+            "version": 1
+        }))
+        .unwrap();
+        let store = Arc::new(Mutex::new(store));
+
+        // 1st server_is_overloaded: records streak without stamping us_cr (caller cools down & switches away).
+        assert!(!record_text_risk_signal(&store, None, "a", RiskSignalKind::ServerOverloaded));
+        {
+            let s = store.lock().unwrap();
+            assert_eq!(s.accounts["a"].empty_response_streak, 1);
+            assert!(s.accounts["a"].routing_override.is_none());
+            assert!(s.accounts["a"].text_auto_switch_enabled);
+        }
+
+        // 2nd consecutive server_is_overloaded: records streak & cools down, but NEVER auto-disables text rotation.
+        assert!(!record_text_risk_signal(&store, None, "a", RiskSignalKind::ServerOverloaded));
+        {
+            let s = store.lock().unwrap();
+            assert_eq!(s.accounts["a"].empty_response_streak, 2);
+            assert!(s.accounts["a"].routing_override.is_none());
+            assert!(s.accounts["a"].text_auto_switch_enabled);
+            assert_eq!(s.accounts["a"].routing_prefs_revision, 0);
+        }
+
+        // Subsequent normal completion clears the error streak (legacy streak >= 2 promotes us_cr only if already flagged).
+        clear_text_empty_response(&store, None, "a");
+        {
+            let s = store.lock().unwrap();
+            assert_eq!(s.accounts["a"].empty_response_streak, 0);
+            assert!(s.accounts["a"].last_empty_response_at.is_none());
+            assert_eq!(s.accounts["a"].routing_override.as_deref(), Some("us_cr"));
+        }
+
+        // Legacy pre-flagged account (streak >= 2, routing_override = None) promotes us_cr on first normal reply.
+        {
+            let mut s = store.lock().unwrap();
+            let acc = s.accounts.get_mut("a").unwrap();
+            acc.routing_override = None;
+            acc.empty_response_streak = 18;
+        }
+        clear_text_empty_response(&store, None, "a");
+        {
+            let s = store.lock().unwrap();
+            assert_eq!(s.accounts["a"].empty_response_streak, 0);
+            assert_eq!(s.accounts["a"].routing_override.as_deref(), Some("us_cr"));
+        }
+    }
+
+    #[test]
+    fn private_upstream_response_headers_are_stripped() {
+        for h in [
+            "chatgpt-account-id",
+            "ChatGPT-Organization-Id",
+            "chatgpt-org-id",
+            "chatgpt-project-id",
+            "openai-organization",
+            "openai-project",
+            "x-openai-organization",
+            "x-openai-project",
+            "x-codex-installation-id",
+            "x-codex-turn-metadata",
+            "x-openai-account-routing-override",
+            "Set-Cookie",
+        ] {
+            assert!(is_private_upstream_response_header(h), "expected private: {h}");
+        }
+        for safe in [
+            "content-type",
+            "x-codex-turn-state",
+            "x-codex-primary-used-percent",
+            "x-codex-plan-type",
+            "x-request-id",
+        ] {
+            assert!(!is_private_upstream_response_header(safe), "expected safe: {safe}");
+        }
+    }
+
+    #[test]
+    fn build_upstream_headers_forces_identity_accept_encoding_and_preserves_content_encoding() {
+        let mut inbound = hyper::HeaderMap::new();
+        inbound.insert("accept-encoding", "gzip, br, zstd".parse().unwrap());
+        inbound.insert("content-encoding", "zstd".parse().unwrap());
+        let outbound = build_upstream_headers(&inbound, "chatgpt.com");
+        assert_eq!(
+            outbound.get(reqwest::header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("identity")
+        );
+        assert_eq!(
+            outbound.get(reqwest::header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("zstd")
+        );
     }
 }

@@ -178,6 +178,30 @@ pub struct AppSettings {
     #[serde(default = "default_false")]
     pub relay_auto_switch_in: bool,
 
+    /// 单号限流（见 account_limit.rs）：同一个号的在途数 / 每分钟新开数 / 最小间隔。默认关。
+    #[serde(default = "default_false")]
+    pub account_limit_enabled: bool,
+    #[serde(default = "default_account_limit_max_concurrent")]
+    pub account_limit_max_concurrent: u32,
+    #[serde(default = "default_account_limit_per_minute")]
+    pub account_limit_per_minute: u32,
+    #[serde(default = "default_account_limit_min_gap_ms")]
+    pub account_limit_min_gap_ms: u64,
+
+    /// 席位分摊：没有绑定的新会话分到当前最闲的可轮换账号，之后粘住。默认关。
+    #[serde(default = "default_false")]
+    pub session_spread_enabled: bool,
+
+    /// WS 遇到全局过载且尚无产出时，代理是否自己同号重发（最多 3 次）。默认开（兼容旧版 Codex）；
+    /// 客户端都是新版 Codex 时可关，避免和客户端自己的重试叠加放大请求量。
+    #[serde(default = "default_true")]
+    pub ws_overload_resend: bool,
+
+    /// 统一客户端指纹（见 client_identity.rs）：出站请求的 codex 设备号、系统、版本统一成
+    /// Server 那台机器的实际值；client / solo 模式定时从 Server 同步。默认关。
+    #[serde(default = "default_false")]
+    pub client_identity_sync: bool,
+
     /// client 模式：HTTP 也走本机直连上游（跟 WS 同路），跳过 Server 转发；
     /// access_token 仍从 Server 拉。适合 Server 出口不稳但本机出口稳的场景。
     #[serde(default = "default_false")]
@@ -188,6 +212,10 @@ pub struct AppSettings {
     /// 本机用户在 UI 里切的号是权威。disk 写 `~/.codex/auth.json` 也由本机自己写。
     #[serde(default = "default_false")]
     pub client_owns_current: bool,
+
+    /// 并发统计里给对端 IP 起名（如 "192.168.2.29" → "3090"）；未配置时显示 IP，回环地址显示「本机」。
+    #[serde(default)]
+    pub concurrency_source_labels: HashMap<String, String>,
 }
 
 fn default_bootstrap_byte_cap() -> usize {
@@ -216,6 +244,18 @@ fn default_inactive_refresh_days() -> u32 {
 
 fn default_false() -> bool {
     false
+}
+
+fn default_account_limit_max_concurrent() -> u32 {
+    3
+}
+
+fn default_account_limit_per_minute() -> u32 {
+    10
+}
+
+fn default_account_limit_min_gap_ms() -> u64 {
+    2000
 }
 
 fn default_true() -> bool {
@@ -328,8 +368,16 @@ impl Default for AppSettings {
             proxy_bootstrap_time_cap_ms: default_bootstrap_time_cap_ms(),
             relay_auto_switch_out: true,
             relay_auto_switch_in: false,
+            account_limit_enabled: false,
+            account_limit_max_concurrent: default_account_limit_max_concurrent(),
+            account_limit_per_minute: default_account_limit_per_minute(),
+            account_limit_min_gap_ms: default_account_limit_min_gap_ms(),
+            session_spread_enabled: false,
+            ws_overload_resend: true,
+            client_identity_sync: false,
             client_direct_upstream: false,
             client_owns_current: false,
+            concurrency_source_labels: HashMap::new(),
         }
     }
 }
@@ -483,10 +531,33 @@ pub struct Account {
     pub image_auto_switch_enabled: bool,
     #[serde(default)]
     pub routing_prefs_revision: u64,
+    /// Team / Business 工作区显示名称（来自 `/backend-api/accounts/check`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
+    /// Team / Business 工作区角色（如 `account-owner` / `standard-user`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_role: Option<String>,
+    /// 正常使用中被动观测到的连续空响应次数（HTTP 200 但 0 token / 无 response.completed）；
+    /// 任一次正常回复后自动清零。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub empty_response_streak: u32,
+    /// 最近一次被动观测到空响应的时间戳（Unix 秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_empty_response_at: Option<i64>,
+    /// 命中风控/过载后自动启用的上游路由覆盖（如 `"us_cr"` → `x-openai-account-routing-override: us_cr`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_override: Option<String>,
+    /// 账号绑定的独立出口代理节点名（按节点名绑定，同邮箱下的多个号共用同一个节点；`None` 走默认 Clash Verge ChatGPT 节点）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_node: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl Account {
@@ -1462,6 +1533,18 @@ impl AccountStore {
     ) -> Account {
         let id = uuid::Uuid::new_v4().to_string();
         let refresh_token = Self::extract_refresh_token(&auth_json);
+        let initial_proxy_node = {
+            let email_key = crate::proxy_nodes::normalize_email_key(&name);
+            let inherited = email_key.as_deref().and_then(|key| {
+                self.accounts.values().find_map(|a| {
+                    (a.is_chatgpt_oauth()
+                        && crate::proxy_nodes::normalize_email_key(&a.name).as_deref() == Some(key))
+                    .then(|| a.proxy_node.clone())
+                    .flatten()
+                })
+            });
+            inherited.or_else(|| crate::proxy_nodes::cpm_node_for_email(&name))
+        };
         let account = Account {
             id: id.clone(),
             name,
@@ -1489,9 +1572,15 @@ impl AccountStore {
             relay_protocol: None,
             relay_category: None,
             is_session_anchor: false,
-            text_auto_switch_enabled: true,
-            image_auto_switch_enabled: true,
+            text_auto_switch_enabled: false,
+            image_auto_switch_enabled: false,
             routing_prefs_revision: 0,
+            workspace_name: None,
+            workspace_role: None,
+            empty_response_streak: 0,
+            last_empty_response_at: None,
+            routing_override: None,
+            proxy_node: initial_proxy_node,
         };
 
         self.accounts.insert(id.clone(), account.clone());
@@ -1563,6 +1652,12 @@ impl AccountStore {
             text_auto_switch_enabled: true,
             image_auto_switch_enabled: true,
             routing_prefs_revision: 0,
+            workspace_name: None,
+            workspace_role: None,
+            empty_response_streak: 0,
+            last_empty_response_at: None,
+            routing_override: None,
+            proxy_node: None,
         };
 
         self.accounts.insert(id.clone(), account.clone());
@@ -1616,6 +1711,12 @@ impl AccountStore {
             text_auto_switch_enabled: true,
             image_auto_switch_enabled: true,
             routing_prefs_revision: 0,
+            workspace_name: None,
+            workspace_role: None,
+            empty_response_streak: 0,
+            last_empty_response_at: None,
+            routing_override: None,
+            proxy_node: None,
         };
 
         self.accounts.insert(id, account.clone());
@@ -1623,6 +1724,77 @@ impl AccountStore {
             self.settings.current_antigravity_account_id = Some(account.id.clone());
         }
         account
+    }
+
+    /// 按账号设置出口代理节点，并自动联动同一邮箱下的所有 ChatGPT 账号（同邮箱共用一个 IP）。
+    /// `node = None` 或空字符串表示清除绑定、恢复默认（Clash Verge ChatGPT 节点）。
+    pub fn set_proxy_node_for_account(
+        &mut self,
+        id: &str,
+        node: Option<String>,
+    ) -> Result<Vec<String>, String> {
+        let normalized_node = node
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let email_key = {
+            let acc = self
+                .accounts
+                .get(id)
+                .ok_or_else(|| format!("Account not found: {id}"))?;
+            if !acc.is_chatgpt_oauth() {
+                return Err("出口代理节点仅支持 ChatGPT 账号".to_string());
+            }
+            crate::proxy_nodes::normalize_email_key(&acc.name)
+        };
+        let mut updated_ids = Vec::new();
+        for (aid, acc) in self.accounts.iter_mut() {
+            if !acc.is_chatgpt_oauth() {
+                continue;
+            }
+            let same_target = aid == id
+                || email_key
+                    .as_deref()
+                    .is_some_and(|key| crate::proxy_nodes::normalize_email_key(&acc.name).as_deref() == Some(key));
+            if same_target {
+                acc.proxy_node = normalized_node.clone();
+                updated_ids.push(aid.clone());
+            }
+        }
+        Ok(updated_ids)
+    }
+
+    /// 用 Chrome Profile Manager 的 `profiles.json` 对齐所有 ChatGPT 账号的出口代理节点。
+    /// 不在 CPM 里的邮箱保持原样（`None` 即默认走 Clash Verge ChatGPT 节点）。
+    /// 返回 `(已更新账号数, 命中 CPM 的账号列表 (id, node))`。
+    pub fn sync_proxy_nodes_from_cpm(
+        &mut self,
+        overwrite_existing: bool,
+    ) -> (usize, Vec<(String, String)>) {
+        let cpm_map = crate::proxy_nodes::load_cpm_email_proxy_map();
+        if cpm_map.is_empty() {
+            return (0, Vec::new());
+        }
+        let mut updated = 0usize;
+        let mut applied = Vec::new();
+        for (aid, acc) in self.accounts.iter_mut() {
+            if !acc.is_chatgpt_oauth() {
+                continue;
+            }
+            let Some(email_key) = crate::proxy_nodes::normalize_email_key(&acc.name) else {
+                continue;
+            };
+            let Some(cpm_node) = cpm_map.get(&email_key) else {
+                continue;
+            };
+            if overwrite_existing || acc.proxy_node.is_none() {
+                if acc.proxy_node.as_deref() != Some(cpm_node.as_str()) {
+                    acc.proxy_node = Some(cpm_node.clone());
+                    updated += 1;
+                }
+                applied.push((aid.clone(), cpm_node.clone()));
+            }
+        }
+        (updated, applied)
     }
 
     /// 切换到指定账号

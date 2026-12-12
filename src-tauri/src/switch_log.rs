@@ -22,6 +22,8 @@ pub enum SwitchReason {
     AutoQuotaRefresh,
     BackgroundKeepalive,
     RemoteFallback,
+    /// 当前号连续空响应（文本请求没有任何输出），判定该号文本异常
+    EmptyResponses,
 }
 
 impl std::fmt::Display for SwitchReason {
@@ -38,6 +40,7 @@ impl std::fmt::Display for SwitchReason {
             SwitchReason::AutoQuotaRefresh => write!(f, "自动刷新"),
             SwitchReason::BackgroundKeepalive => write!(f, "后台保活"),
             SwitchReason::RemoteFallback => write!(f, "Server 不可达回退"),
+            SwitchReason::EmptyResponses => write!(f, "连续空响应"),
         }
     }
 }
