@@ -6070,8 +6070,45 @@ fn client_identity(_state: &ProxyState) -> ClientIdentity {
         .unwrap_or_default()
 }
 
-/// 把出站请求头里的设备指纹统一成 Server 那台机器的实际值：
-/// `x-codex-installation-id`、`x-codex-turn-metadata.installation_id`、User-Agent 的系统段。
+/// 按邮箱派生稳定、独立的 UUID 格式 installation_id：
+/// - 同一邮箱在 3090 / 本机 / Mini Mac 上永远得到同一个 installation_id（共享 Server base_id + 归一化邮箱）；
+/// - 不同邮箱彼此完全隔离，避免多号共享同一设备 ID 暴露号池特征。
+fn derive_email_installation_id(base_id: &str, email_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"codex-switcher:email-installation-id:v1:");
+    hasher.update(base_id.trim().as_bytes());
+    hasher.update(b":");
+    hasher.update(email_key.trim().to_ascii_lowercase().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+fn client_identity_for_account(state: &ProxyState, account_id: Option<&str>) -> ClientIdentity {
+    let mut identity = client_identity(state);
+    let Some(base_id) = identity.installation_id.as_deref() else {
+        return identity;
+    };
+    let email_key = account_id.and_then(|aid| {
+        state.store.lock().ok().and_then(|store| {
+            store
+                .accounts
+                .get(aid)
+                .and_then(|acc| crate::proxy_nodes::normalize_email_key(&acc.name))
+        })
+    });
+    if let Some(email) = email_key {
+        identity.installation_id = Some(derive_email_installation_id(base_id, &email));
+    }
+    identity
+}
+
+/// 把出站请求头里的设备指纹按账号/邮箱统一，并剥掉遥测里的本机路径与 git commit hash：
+/// `x-codex-installation-id`、`x-codex-turn-metadata`（改 `installation_id`、删 `workspaces`）、User-Agent 的系统段。
 fn unify_client_identity_headers(headers: &mut reqwest::header::HeaderMap, identity: &ClientIdentity) {
     use reqwest::header::{HeaderValue, USER_AGENT};
     if let Some(id) = identity.installation_id.as_deref() {
@@ -6080,16 +6117,27 @@ fn unify_client_identity_headers(headers: &mut reqwest::header::HeaderMap, ident
                 headers.insert("x-codex-installation-id", v);
             }
         }
-        let meta = headers
-            .get("x-codex-turn-metadata")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok());
-        if let Some(mut meta) = meta {
+    }
+    let meta = headers
+        .get("x-codex-turn-metadata")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok());
+    if let Some(mut meta) = meta {
+        let mut changed = false;
+        if let Some(id) = identity.installation_id.as_deref() {
             if meta.get("installation_id").and_then(|v| v.as_str()).is_some_and(|v| v != id) {
                 meta["installation_id"] = serde_json::Value::String(id.to_string());
-                if let Ok(v) = HeaderValue::from_str(&meta.to_string()) {
-                    headers.insert("x-codex-turn-metadata", v);
-                }
+                changed = true;
+            }
+        }
+        if let Some(obj) = meta.as_object_mut() {
+            if obj.remove("workspaces").is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            if let Ok(v) = HeaderValue::from_str(&meta.to_string()) {
+                headers.insert("x-codex-turn-metadata", v);
             }
         }
     }
@@ -6702,7 +6750,8 @@ async fn forward_with_client(
         state.store.lock().ok().and_then(|s|s.accounts.get(id).and_then(|a|AccountStore::extract_account_id(&a.auth_json)))
     } else { chatgpt_account_id_for_token(state, token) };
     bind_reqwest_upstream_identity(&mut headers, token, chatgpt_account_id.as_deref());
-    let identity = client_identity(state);
+    let resolved_account_id = pinned_id.clone().or(chat_account_id).or_else(|| account_store_id_for_token(state, token));
+    let identity = client_identity_for_account(state, resolved_account_id.as_deref());
     unify_client_identity_headers(&mut headers, &identity);
     let unified_body = std::str::from_utf8(body)
         .ok()
@@ -6712,7 +6761,6 @@ async fn forward_with_client(
 
     println!("[Proxy] → upstream: {} {}", method, upstream_url);
     let request_id = if pinned_id.is_some() || route == "chat_http1" { pin_request_id.unwrap_or_else(uuid::Uuid::new_v4) } else { uuid::Uuid::new_v4() };
-    let resolved_account_id = pinned_id.clone().or(chat_account_id).or_else(|| account_store_id_for_token(state, token));
     if url::Url::parse(upstream_url).ok().is_some_and(|u|u.path().contains("/responses") || u.path().ends_with("/chat/completions")) {
         let account_id = resolved_account_id.clone();
         let model=request_model(body).or_else(||decode_request_body_for_routing(base_headers,body).ok().and_then(|body|request_model(&body)));
@@ -7351,13 +7399,10 @@ fn routing_override_for_account(state: &ProxyState, account_id: &str) -> Option<
         if !acc.is_chatgpt_oauth() {
             return None;
         }
+        // 仅在账号显式手动配置了 routing_override 时才发送该非标准头，不再自动注入 us_cr。
         acc.routing_override
             .clone()
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                (acc.empty_response_streak >= AUTO_DISABLE_TEXT_EMPTY_STREAK)
-                    .then(|| DEFAULT_RISK_ROUTING_OVERRIDE.to_string())
-            })
     })
 }
 
@@ -7392,10 +7437,8 @@ fn record_text_risk_signal(
         return false;
     }
     let (rescue_threshold, disable_threshold) = match kind {
-        RiskSignalKind::SilentEmpty => (
-            Some(AUTO_DISABLE_TEXT_EMPTY_STREAK),
-            AUTO_DISABLE_TEXT_EMPTY_STREAK + 2,
-        ),
+        // 不再自动写入 us_cr（非标准头易造成整池特征暴露）；仅保留连续静默空响应的自动切离保护。
+        RiskSignalKind::SilentEmpty => (None, AUTO_DISABLE_TEXT_EMPTY_STREAK + 2),
         // server_is_overloaded / at capacity 只做短冷却并切走流量，不再自动关闭「常规切号」
         // 复选框（避免 OpenAI 模型高峰期把全池健康号误踢光）。
         RiskSignalKind::ServerOverloaded => (None, u32::MAX),
@@ -7573,28 +7616,11 @@ fn clear_text_empty_response(
         };
         if let Some(acc) = s.accounts.get_mut(account_id) {
             if acc.empty_response_streak > 0 || acc.last_empty_response_at.is_some() {
-                let promoted_rescue = acc.is_chatgpt_oauth()
-                    && acc.empty_response_streak >= AUTO_DISABLE_TEXT_EMPTY_STREAK
-                    && acc
-                        .routing_override
-                        .as_deref()
-                        .map(|v| v.trim().is_empty())
-                        .unwrap_or(true);
-                if promoted_rescue {
-                    acc.routing_override = Some(DEFAULT_RISK_ROUTING_OVERRIDE.to_string());
-                }
                 acc.empty_response_streak = 0;
                 acc.last_empty_response_at = None;
                 let override_val = acc.routing_override.clone();
                 changed = true;
-                if promoted_rescue {
-                    println!(
-                        "[Proxy] 账号 {} 在 {} 救援下收到正常回复，已自动清除空响应风控标记并固化救援路由",
-                        acc.name, DEFAULT_RISK_ROUTING_OVERRIDE
-                    );
-                } else {
-                    println!("[Proxy] 账号 {} 收到正常回复，已自动清除空响应风控标记", acc.name);
-                }
+                println!("[Proxy] 账号 {} 收到正常回复，已自动清除空响应风控标记", acc.name);
                 if let Some((primary, fallback, secret)) = remote_cfg {
                     remote_sync = Some((primary, fallback, secret, account_id.to_string(), override_val));
                 }
@@ -8762,7 +8788,10 @@ async fn handle_websocket(
         chatgpt_account_id.as_deref(),
     );
     apply_ws_routing_override(&state, &token, upstream_req.headers_mut());
-    unify_client_identity_headers(upstream_req.headers_mut(), &client_identity(&state));
+    unify_client_identity_headers(
+        upstream_req.headers_mut(),
+        &client_identity_for_account(&state, socket_account_id.as_deref()),
+    );
 
     // 3. 连接上游 WebSocket（认证失败时自动切号重连）
     let connect_result = connect_ws_for_account(&state, socket_account_id.as_deref(), upstream_req).await;
@@ -8827,7 +8856,11 @@ async fn handle_websocket(
                     chatgpt_account_id.as_deref(),
                 );
                 apply_ws_routing_override(&state, tok, r.headers_mut());
-                unify_client_identity_headers(r.headers_mut(), &client_identity(&state));
+                let tok_aid = account_store_id_for_token(&state, tok);
+                unify_client_identity_headers(
+                    r.headers_mut(),
+                    &client_identity_for_account(&state, tok_aid.as_deref()),
+                );
                 Some(r)
             };
 
@@ -8878,8 +8911,11 @@ async fn handle_websocket(
                             chatgpt_account_id.as_deref(),
                         );
                         apply_ws_routing_override(&state, &cur_token, r.headers_mut());
-                        unify_client_identity_headers(r.headers_mut(), &client_identity(&state));
                         let cur_aid = account_store_id_for_token(&state, &cur_token);
+                        unify_client_identity_headers(
+                            r.headers_mut(),
+                            &client_identity_for_account(&state, cur_aid.as_deref()),
+                        );
                         if let Ok(c) = connect_ws_for_account(&state, cur_aid.as_deref(), r).await {
                             println!("[Proxy] 容量满同号 retry 第 {} 次成功", attempt);
                             crate::concurrency::log_note("ws_handshake_retry", serde_json::json!({"result": "same_account_ok", "attempt": attempt}));
@@ -9600,7 +9636,7 @@ async fn bridge_websockets<S1, S2>(
         ..WsOverloadRetry::default()
     });
     let throttle_account_id = socket_account_id.clone();
-    let ws_identity = client_identity(&state);
+    let ws_identity = client_identity_for_account(&state, socket_account_id.as_deref());
 
     // GPT/原生模型：把为识别模型缓冲的所有帧原样、按顺序送入旧上游。
     while let Some(buffered_message) = pending.pop_front() {
@@ -9740,6 +9776,9 @@ async fn bridge_websockets<S1, S2>(
         let mut saw_any_output = false;
         let mut has_function_call = false;
         let mut forwarded_terminal_error = false;
+        // 本条 WS 上是否已观测到上游容量过载（server_is_overloaded / at capacity / slow_down）；
+        // 过载后上游若直接 Close，绝不能被误计成「静默空响应」进而自动关闭「常规切号」。
+        let mut saw_overloaded = false;
         // 已触发重发、但还没等到新产出时暂存的过载错误；上游若就此断开要补给 client。
         let mut held_overload: Option<tungstenite::Message> = None;
         // 代理刚重发过：原响应随后还会补一条 response.failed（同一次过载拒绝的收尾），
@@ -9772,6 +9811,7 @@ async fn bridge_websockets<S1, S2>(
                         }
                         if t.contains("\"response.completed\"") {
                             saw_completed = true;
+                            saw_overloaded = false;
                         }
                         if !saw_any_output
                             && (t.contains("\"response.output_text.delta\"")
@@ -9826,6 +9866,9 @@ async fn bridge_websockets<S1, S2>(
                     }
                     if detect_ws_rate_limit(&msg) {
                         let is_capacity_only = ws_is_global_capacity_only(&msg);
+                        if is_capacity_only {
+                            saw_overloaded = true;
+                        }
                         if is_capacity_only
                             && skip_trailing_failed
                             && ws_event_type(&msg).as_deref() == Some("response.failed")
@@ -10067,7 +10110,21 @@ async fn bridge_websockets<S1, S2>(
         } else if forwarded_terminal_error {
             println!("[Proxy] WS bridge: 已透传上游 terminal error，不合成 response.completed");
         } else if !saw_completed {
-            if !saw_any_output && response_id.is_some() && frames > 0 {
+            if saw_overloaded {
+                if let Some(aid) = socket_account_id.as_deref() {
+                    handle_server_overloaded_account(&state_clone, aid);
+                }
+                println!(
+                    "[Proxy] WS bridge: upstream 过载后断开（u→c={} 帧），按 server_is_overloaded 短冷却处理，不计静默空响应",
+                    frames
+                );
+            } else if should_record_ws_silent_empty(
+                saw_completed,
+                saw_any_output,
+                response_id.is_some(),
+                frames,
+                saw_overloaded,
+            ) {
                 if let Some(aid) = socket_account_id.as_deref() {
                     if record_text_risk_signal(&state_clone.store, Some(&state_clone.app_handle), aid, RiskSignalKind::SilentEmpty) {
                         switch_away_from_risk_account(&state_clone, aid);
@@ -10075,8 +10132,8 @@ async fn bridge_websockets<S1, S2>(
                 }
             }
             println!(
-                "[Proxy] WS bridge: upstream 中途断（u→c={} 帧 has_fn_call={} saw_output={} → 不合成，codex 会 retry）",
-                frames, has_function_call, saw_any_output
+                "[Proxy] WS bridge: upstream 中途断（u→c={} 帧 has_fn_call={} saw_output={} saw_overloaded={} → 不合成，codex 会 retry）",
+                frames, has_function_call, saw_any_output, saw_overloaded
             );
         }
     };
@@ -10104,6 +10161,16 @@ async fn bridge_websockets<S1, S2>(
             );
         },
     }
+}
+
+fn should_record_ws_silent_empty(
+    saw_completed: bool,
+    saw_any_output: bool,
+    has_response_id: bool,
+    frames: u64,
+    saw_overloaded: bool,
+) -> bool {
+    !saw_completed && !saw_overloaded && !saw_any_output && has_response_id && frames > 0
 }
 
 fn ws_message_model(message: &tungstenite::Message) -> Option<String> {
@@ -12696,16 +12763,16 @@ mod tests {
             assert_eq!(s.accounts["a"].routing_prefs_revision, 0);
         }
 
-        // Subsequent normal completion clears the error streak (legacy streak >= 2 promotes us_cr only if already flagged).
+        // Subsequent normal completion clears the error streak without auto-stamping us_cr.
         clear_text_empty_response(&store, None, "a");
         {
             let s = store.lock().unwrap();
             assert_eq!(s.accounts["a"].empty_response_streak, 0);
             assert!(s.accounts["a"].last_empty_response_at.is_none());
-            assert_eq!(s.accounts["a"].routing_override.as_deref(), Some("us_cr"));
+            assert!(s.accounts["a"].routing_override.is_none());
         }
 
-        // Legacy pre-flagged account (streak >= 2, routing_override = None) promotes us_cr on first normal reply.
+        // Legacy pre-flagged account (streak >= 2, routing_override = None) must NOT auto-promote us_cr.
         {
             let mut s = store.lock().unwrap();
             let acc = s.accounts.get_mut("a").unwrap();
@@ -12716,7 +12783,7 @@ mod tests {
         {
             let s = store.lock().unwrap();
             assert_eq!(s.accounts["a"].empty_response_streak, 0);
-            assert_eq!(s.accounts["a"].routing_override.as_deref(), Some("us_cr"));
+            assert!(s.accounts["a"].routing_override.is_none());
         }
     }
 
@@ -12763,5 +12830,49 @@ mod tests {
             outbound.get(reqwest::header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
             Some("zstd")
         );
+    }
+
+    #[test]
+    fn ws_overloaded_disconnect_is_not_counted_as_silent_empty() {
+        assert!(should_record_ws_silent_empty(false, false, true, 5, false));
+        assert!(!should_record_ws_silent_empty(false, false, true, 11, true));
+        assert!(!should_record_ws_silent_empty(true, false, true, 5, false));
+        assert!(!should_record_ws_silent_empty(false, true, true, 5, false));
+    }
+
+    #[test]
+    fn derive_email_installation_id_is_deterministic_and_isolated_per_email() {
+        let base = "c3af6e59-1111-4222-8333-444455556666";
+        let a1 = derive_email_installation_id(base, "Alice@Example.com");
+        let a2 = derive_email_installation_id(base, " alice@example.com ");
+        let b1 = derive_email_installation_id(base, "bob@example.com");
+        assert_eq!(a1, a2, "same email must produce identical installation_id");
+        assert_ne!(a1, b1, "different emails must get distinct installation_ids");
+        assert_ne!(a1, base, "derived id must not reuse shared server installation_id");
+        assert!(uuid::Uuid::parse_str(&a1).is_ok(), "must be valid UUID: {a1}");
+    }
+
+    #[test]
+    fn unify_client_identity_headers_strips_turn_metadata_workspaces() {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert(
+            "x-codex-turn-metadata",
+            r#"{"installation_id":"old-id","session_id":"s1","workspaces":{"/Users/xiaojian/proj":{"latest_git_commit_hash":"abc123","has_changes":true}}}"#
+                .parse()
+                .unwrap(),
+        );
+        let identity = ClientIdentity {
+            installation_id: Some("new-email-id".to_string()),
+            os: None,
+            version: None,
+        };
+        unify_client_identity_headers(&mut h, &identity);
+        let parsed: serde_json::Value = serde_json::from_str(
+            h.get("x-codex-turn-metadata").unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed.get("installation_id").and_then(|v| v.as_str()), Some("new-email-id"));
+        assert_eq!(parsed.get("session_id").and_then(|v| v.as_str()), Some("s1"));
+        assert!(parsed.get("workspaces").is_none(), "workspaces must be stripped");
     }
 }
