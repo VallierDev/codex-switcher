@@ -4139,54 +4139,23 @@ async fn handle_chat_inbound(
                 "image_count": image_count, "retrying": retrying,
             })
         );
-        // 流内 server_is_overloaded 按账号级 503 处理：不浪费同号重试，立刻冷却并切到健康号重发。
+        // 流内 server_is_overloaded / at capacity 属于上游瞬时算力拒绝：
+        // 绝不冷却、不清 session_affinity、不切号（避免拆碎 prompt cache 并连带打挂其他健康号），
+        // 仅同号短退避重试一次。
         if has_server_overloaded {
-            let disabled = record_text_risk_signal(
-                &state.store,
-                Some(&state.app_handle),
-                &account_id,
-                RiskSignalKind::ServerOverloaded,
+            if empty_retry_left > 0 {
+                println!(
+                    "[ChatInbound] {} 触发 server_is_overloaded/capacity：不切号不冷却，2s 后同号重试",
+                    actual_name.as_deref().unwrap_or(&account_id)
+                );
+                empty_retry_left -= 1;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+            println!(
+                "[ChatInbound] {} 同号重试仍触发 server_is_overloaded/capacity：不切号，返回错误交由上游调用方退避",
+                actual_name.as_deref().unwrap_or(&account_id)
             );
-            let cooldown_secs = if disabled {
-                EMPTY_COOLDOWN_SECS
-            } else {
-                SERVER_OVERLOADED_COOLDOWN_SECS
-            };
-            state.session_affinity.invalidate_account(&account_id);
-            if let Ok(mut cd) = state.quota_cooldown.lock() {
-                cd.insert(account_id.clone(), Utc::now().timestamp() + cooldown_secs);
-            }
-            let follows_current =
-                matches!(pick, ChatInboundPick::FollowCurrent | ChatInboundPick::PoolCurrent);
-            if follows_current && empty_switch_left > 0 {
-                empty_switch_left -= 1;
-                match pick_next_account(&state) {
-                    PickResult::Found { id, token: next } if id != account_id => {
-                        match do_switch(&state, &id, SwitchReason::EmptyResponses) {
-                            Ok(()) => {
-                                println!(
-                                    "[ChatInbound] {} 触发 server_is_overloaded（按账号级 503 处理）：冷却 {} 分钟{}，已切到健康号 {} 并重试",
-                                    actual_name.as_deref().unwrap_or(&account_id),
-                                    cooldown_secs / 60,
-                                    if disabled { " + 已移出常规切号" } else { "" },
-                                    id
-                                );
-                                token = next;
-                                account_id = id;
-                                continue;
-                            }
-                            Err(e) => eprintln!("[ChatInbound] server_is_overloaded 切号失败：{}", e),
-                        }
-                    }
-                    _ => eprintln!(
-                        "[ChatInbound] {} 触发 server_is_overloaded，已冷却 {} 分钟但无其他健康号可切",
-                        account_id,
-                        cooldown_secs / 60
-                    ),
-                }
-            } else if follows_current {
-                switch_away_from_risk_account(&state, &account_id);
-            }
             return empty_chat_response(&sid);
         }
         if !retrying {
@@ -7532,40 +7501,17 @@ fn record_text_risk_signal(
     should_switch_away
 }
 
-/// 将流内 `server_is_overloaded` / `at capacity` 按账号级短时 503 处理：
-/// 立刻记账、按阶梯短冷却（3m / 10m / 15m）、清掉该号 session affinity 并切到健康号；
-/// 不再自动关闭「常规切号」复选框，避免官方模型高峰期误把全池踢光。
-fn handle_server_overloaded_account(state: &ProxyState, account_id: &str) {
+/// 流内 `server_is_overloaded` / `at capacity` 属于上游集群瞬时算力拒绝：
+/// 绝不冷却、不清 session_affinity、不切号、不计空响应（避免拆碎缓存并把流量连锁打挂其他健康号），
+/// 仅记日志交由客户端同号退避重试。
+fn handle_server_overloaded_account(_state: &ProxyState, account_id: &str) {
     if account_id.is_empty() {
         return;
     }
-    let _ = record_text_risk_signal(
-        &state.store,
-        Some(&state.app_handle),
-        account_id,
-        RiskSignalKind::ServerOverloaded,
-    );
-    let streak = state
-        .store
-        .lock()
-        .ok()
-        .and_then(|s| s.accounts.get(account_id).map(|a| a.empty_response_streak))
-        .unwrap_or(1);
-    let cooldown_secs = match streak {
-        0 | 1 => SERVER_OVERLOADED_COOLDOWN_SECS,
-        2 => 10 * 60,
-        _ => 15 * 60,
-    };
-    if let Ok(mut cd) = state.quota_cooldown.lock() {
-        cd.insert(account_id.to_string(), Utc::now().timestamp() + cooldown_secs);
-    }
     println!(
-        "[Proxy] 账号 {} 触发 server_is_overloaded/capacity（连续 {} 次）：短冷却 {} 分钟并立即切走流量（保留常规切号）",
-        account_id,
-        streak,
-        cooldown_secs / 60
+        "[Proxy] 账号 {} 触发 server_is_overloaded/capacity：不冷却、不切号、保留 session affinity（由客户端同号退避重试）",
+        account_id
     );
-    switch_away_from_risk_account(state, account_id);
 }
 
 /// 当被判风控的账号正好是当前激活号时，立即把该号从 session affinity 移除并自动切到下一个健康的常规切号候选。
