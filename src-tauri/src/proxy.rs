@@ -3958,7 +3958,7 @@ async fn handle_chat_inbound(
         reqwest::header::HeaderValue::from_static(crate::codex_ua::CODEX_ORIGINATOR),
     );
     if let Ok(v) = reqwest::header::HeaderValue::from_str(&sid) {
-        headers.insert(reqwest::header::HeaderName::from_static("session_id"), v);
+        headers.insert(reqwest::header::HeaderName::from_static("session-id"), v);
     }
 
     headers.insert(
@@ -6000,6 +6000,9 @@ fn derive_server_proxy_url(api_url: &str, proxy_port: u16) -> Option<String> {
 fn headers_without_turn_state(base: &reqwest::header::HeaderMap) -> reqwest::header::HeaderMap {
     let mut h = base.clone();
     h.remove("x-codex-turn-state");
+    h.remove("x-client-request-id");
+    h.remove("idempotency-key");
+    h.remove("x-request-id");
     h
 }
 
@@ -6050,6 +6053,7 @@ fn chatgpt_account_id_for_token(state: &ProxyState, token: &str) -> Option<Strin
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ClientIdentity {
+    email_key: Option<String>,
     installation_id: Option<String>,
     os: Option<String>,
     terminal: Option<String>,
@@ -6060,6 +6064,7 @@ struct ClientIdentity {
 fn client_identity(_state: &ProxyState) -> ClientIdentity {
     crate::client_identity::current()
         .map(|i| ClientIdentity {
+            email_key: None,
             installation_id: i.installation_id,
             os: i.os,
             terminal: None,
@@ -6067,6 +6072,24 @@ fn client_identity(_state: &ProxyState) -> ClientIdentity {
             fallback_ua: None,
         })
         .unwrap_or_default()
+}
+
+/// 按邮箱派生稳定、独立的 UUID 格式 session_id/thread_id：
+/// 同一个会话留在同一个邮箱时永远保持相同的 UUID（不破坏粘性路由与缓存），
+/// 一旦切到另一个邮箱，立刻变成完全无关的 UUID，杜绝跨号通过 session-id/thread-id 关联。
+fn derive_email_session_id(email_key: &str, raw_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"codex-switcher:email-session-id:v1:");
+    hasher.update(email_key.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(b":");
+    hasher.update(raw_id.trim().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
 }
 
 /// 按邮箱派生稳定、独立的 UUID 格式 installation_id：
@@ -6102,6 +6125,7 @@ fn client_identity_for_account(state: &ProxyState, account_id: Option<&str>) -> 
             .installation_id
             .as_deref()
             .unwrap_or("codex-switcher-default");
+        identity.email_key = Some(email.clone());
         identity.installation_id = Some(derive_email_installation_id(base_id, &email));
         let (os, term) = crate::codex_ua::device_profile_for_email(&email);
         identity.os = Some(os.to_string());
@@ -6122,6 +6146,22 @@ fn unify_client_identity_headers(headers: &mut reqwest::header::HeaderMap, ident
             }
         }
     }
+    if let Some(email) = identity.email_key.as_deref() {
+        for hdr_name in ["session-id", "thread-id", "x-session-id"] {
+            if let Some(orig) = headers
+                .get(hdr_name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            {
+                let derived = derive_email_session_id(email, &orig);
+                if let Ok(v) = HeaderValue::from_str(&derived) {
+                    headers.insert(hdr_name, v);
+                }
+            }
+        }
+    }
     let meta = headers
         .get("x-codex-turn-metadata")
         .and_then(|v| v.to_str().ok())
@@ -6132,6 +6172,21 @@ fn unify_client_identity_headers(headers: &mut reqwest::header::HeaderMap, ident
             if meta.get("installation_id").and_then(|v| v.as_str()).is_some_and(|v| v != id) {
                 meta["installation_id"] = serde_json::Value::String(id.to_string());
                 changed = true;
+            }
+        }
+        if let Some(email) = identity.email_key.as_deref() {
+            if let Some(orig_sid) = meta
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            {
+                let derived = derive_email_session_id(email, &orig_sid);
+                if orig_sid != derived {
+                    meta["session_id"] = serde_json::Value::String(derived);
+                    changed = true;
+                }
             }
         }
         if let Some(obj) = meta.as_object_mut() {
@@ -6329,6 +6384,13 @@ fn build_upstream_headers(
             || lower == WORKER_ROUTE_HEADER
             || lower == WORKER_FOLLOW_CURRENT_HEADER
             || lower == "x-pi-agent-sdk"
+            || lower == "traceparent"
+            || lower == "tracestate"
+            || lower == "baggage"
+            || lower == "x-forwarded-for"
+            || lower == "x-real-ip"
+            || lower == "forwarded"
+            || lower == "via"
             || lower.starts_with("x-stainless-")
         {
             continue;
@@ -8966,6 +9028,13 @@ async fn handle_websocket(
                 | WORKER_ROUTE_HEADER
                 | WORKER_FOLLOW_CURRENT_HEADER
                 | "x-pi-agent-sdk"
+                | "traceparent"
+                | "tracestate"
+                | "baggage"
+                | "x-forwarded-for"
+                | "x-real-ip"
+                | "forwarded"
+                | "via"
         ) || lower.starts_with("x-stainless-")
         {
             continue;
@@ -9046,6 +9115,13 @@ async fn handle_websocket(
                             | WORKER_ROUTE_HEADER
                             | WORKER_FOLLOW_CURRENT_HEADER
                             | "x-pi-agent-sdk"
+                            | "traceparent"
+                            | "tracestate"
+                            | "baggage"
+                            | "x-forwarded-for"
+                            | "x-real-ip"
+                            | "forwarded"
+                            | "via"
                     ) || lower.starts_with("x-stainless-")
                     {
                         continue;
@@ -12774,6 +12850,7 @@ mod tests {
     #[test]
     fn client_identity_rewrites_headers_body_and_os() {
         let identity = ClientIdentity {
+            email_key: None,
             installation_id: Some("mini-id".into()),
             os: Some("Mac OS 15.7.4; arm64".into()),
             terminal: None,
@@ -13168,5 +13245,26 @@ mod tests {
         assert_eq!(parsed.get("installation_id").and_then(|v| v.as_str()), Some("new-email-id"));
         assert_eq!(parsed.get("session_id").and_then(|v| v.as_str()), Some("s1"));
         assert!(parsed.get("workspaces").is_none(), "workspaces must be stripped");
+
+        // Cross-email session-id / thread-id / turn-metadata.session_id isolation
+        let id_a = ClientIdentity {
+            email_key: Some("a@example.com".into()),
+            installation_id: Some("id-a".into()),
+            ..ClientIdentity::default()
+        };
+        let id_b = ClientIdentity {
+            email_key: Some("b@example.com".into()),
+            installation_id: Some("id-b".into()),
+            ..ClientIdentity::default()
+        };
+        let mut ha = reqwest::header::HeaderMap::new();
+        ha.insert("session-id", "shared-sess-1".parse().unwrap());
+        ha.insert("thread-id", "shared-sess-1".parse().unwrap());
+        let mut hb = ha.clone();
+        unify_client_identity_headers(&mut ha, &id_a);
+        unify_client_identity_headers(&mut hb, &id_b);
+        assert_ne!(ha["session-id"], hb["session-id"]);
+        assert_ne!(ha["thread-id"], hb["thread-id"]);
+        assert_ne!(ha["session-id"], "shared-sess-1");
     }
 }
