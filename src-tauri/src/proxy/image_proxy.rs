@@ -405,17 +405,52 @@ impl ImageLimits {
         })
     }
 
+    /// Pool priority tier:
+    /// 0 = 24h dedicated image pool (`window_minutes >= 1200`), use-it-or-lose-it without touching text quota
+    /// 1 = unknown window (never observed yet; probe once to classify)
+    /// 2 = 5h shared pool (`window_minutes <= 360`), consumes 5h/weekly text quota so use last
+    fn pool_tier(&self, id: &str) -> u8 {
+        let win = self
+            .usage
+            .get(id)
+            .and_then(|u| u.window_minutes)
+            .or_else(|| self.accounts.get(id).and_then(|q| q.limit_window_minutes));
+        match win {
+            Some(m) if m >= 1200 => 0,
+            Some(m) if m > 0 && m <= 360 => 2,
+            _ => 1,
+        }
+    }
+
+    /// Within the 24h dedicated pool (tier 0), drain the window expiring soonest (`reset_at > now`)
+    /// first so quota about to reset isn't wasted. Unstarted/already-reset 24h windows sort after
+    /// active ones (`i64::MAX`) and still ahead of the 5h shared pool.
+    fn expiry_priority(&self, id: &str, tier: u8, now: i64) -> i64 {
+        if tier != 0 {
+            return 0;
+        }
+        self.usage
+            .get(id)
+            .and_then(|u| u.reset_at)
+            .filter(|t| *t > now)
+            .unwrap_or(i64::MAX)
+    }
+
     /// Lower key = preferred for the next image request:
     /// 1) fewer consecutive recent failures (broken/403/timeout accounts never starve healthy ones)
-    /// 2) lower fresh 24h used_percent (tenths of a percent)
-    /// 3) fewer confirmed images in the last 24h (handles lagging headers)
-    /// 4) least recently dispatched (spreads concurrent bursts round-robin)
-    fn balance_key(&self, id: &str, now: i64) -> (u32, u32, usize, u64) {
+    /// 2) pool tier: 24h dedicated (0) -> unknown (1) -> 5h shared (2)
+    /// 3) within 24h dedicated: soonest expiring active window (`reset_at`) first
+    /// 4) lower fresh used_percent (tenths of a percent)
+    /// 5) fewer confirmed images in the last 24h (handles lagging headers)
+    /// 6) least recently dispatched (spreads concurrent bursts round-robin)
+    fn balance_key(&self, id: &str, now: i64) -> (u32, u8, i64, u32, usize, u64) {
         let failures = self.recent_failures.get(id).copied().unwrap_or(0);
+        let tier = self.pool_tier(id);
+        let expiry = self.expiry_priority(id, tier, now);
         let used_tenths = (self.fresh_used_percent(id, now).clamp(0.0, 100.0) * 10.0).round() as u32;
         let generated = self.generated_24h(id, now);
         let last_seq = self.last_dispatched.get(id).copied().unwrap_or(0);
-        (failures, used_tenths, generated, last_seq)
+        (failures, tier, expiry, used_tenths, generated, last_seq)
     }
 
     fn mark_dispatched(&mut self, id: &str) {
@@ -1807,11 +1842,104 @@ mod tests {
             Some("c")
         );
 
-        // 4) Expired usage window resets effective used_percent to 0%.
-        limits.observe_usage("a", obs(80.0, now - 10), 0, "team");
+        // 4) Expired usage window resets effective used_percent to 0% (for 5h shared pool,
+        //    where expiry isn't prioritized, lowest used_percent wins immediately).
+        let obs_5h = |used: f64, reset: i64| ImageUsage {
+            used_percent: used,
+            reset_at: Some(reset),
+            window_minutes: Some(300),
+            observed_at: now,
+        };
+        limits.observe_usage("a", obs_5h(80.0, now - 10), 0, "team");
+        limits.observe_usage("b", obs_5h(12.0, now + 3600), 0, "team");
+        limits.observe_usage("c", obs_5h(12.0, now + 3600), 0, "team");
+        limits.observe_usage("anchor", obs_5h(15.0, now + 3600), 0, "team");
         assert_eq!(
             select_balanced(&limits, &ids, &HashSet::new(), now).as_deref(),
             Some("a")
+        );
+    }
+
+    #[test]
+    fn select_prioritizes_24h_soonest_expiring_before_5h_shared_pool() {
+        let now = 2_000_000;
+        let mut limits = ImageLimits::default();
+        let ids: Vec<String> = vec![
+            "shared_5h".into(),
+            "ded_later".into(),
+            "ded_soon".into(),
+            "ded_fresh".into(),
+        ];
+        // 5h shared pool has 0% used, 0 images — must still wait behind all 24h dedicated accounts.
+        limits.observe_usage(
+            "shared_5h",
+            ImageUsage {
+                used_percent: 0.0,
+                reset_at: Some(now + 1800),
+                window_minutes: Some(300),
+                observed_at: now,
+            },
+            0,
+            "team",
+        );
+        // 24h dedicated expiring later (10h) with low usage (10%).
+        limits.observe_usage(
+            "ded_later",
+            ImageUsage {
+                used_percent: 10.0,
+                reset_at: Some(now + 36_000),
+                window_minutes: Some(1440),
+                observed_at: now,
+            },
+            20,
+            "team",
+        );
+        // 24h dedicated expiring soonest (10m) with high usage (85%) -> MUST go first!
+        limits.observe_usage(
+            "ded_soon",
+            ImageUsage {
+                used_percent: 85.0,
+                reset_at: Some(now + 600),
+                window_minutes: Some(1440),
+                observed_at: now,
+            },
+            1500,
+            "pro",
+        );
+        // 24h dedicated already reset (no active expiry yet) -> after active 24h, before 5h shared.
+        limits.observe_usage(
+            "ded_fresh",
+            ImageUsage {
+                used_percent: 90.0,
+                reset_at: Some(now - 10),
+                window_minutes: Some(1440),
+                observed_at: now - 3600,
+            },
+            0,
+            "team",
+        );
+
+        assert_eq!(
+            select_balanced(&limits, &ids, &HashSet::new(), now).as_deref(),
+            Some("ded_soon")
+        );
+        // Block ded_soon -> ded_later goes next.
+        let mut tried = HashSet::from(["ded_soon".to_string()]);
+        assert_eq!(
+            select_balanced(&limits, &ids, &tried, now).as_deref(),
+            Some("ded_later")
+        );
+        // Block ded_later -> ded_fresh (unstarted 24h) still beats 5h shared.
+        tried.insert("ded_later".into());
+        assert_eq!(
+            select_balanced(&limits, &ids, &tried, now).as_deref(),
+            Some("ded_fresh")
+        );
+        // Only after all 24h accounts are exhausted does 5h shared get picked.
+        tried.insert("ded_fresh".into());
+        assert_eq!(
+            select_balanced(&limits, &ids, &tried, now).as_deref(),
+            Some("shared_5h")
         );
     }
 
