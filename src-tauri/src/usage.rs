@@ -179,7 +179,7 @@ impl UsageFetcher {
         access_token: &str,
         account_id: &str,
     ) -> Option<(Option<String>, Option<String>)> {
-        let client = usage_client();
+        let client = crate::proxy_nodes::http_client_for_token(access_token, None).ok()?;
         let resp = client
             .get("https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27")
             .header("Authorization", format!("Bearer {}", access_token))
@@ -288,7 +288,10 @@ impl UsageFetcher {
         let mut current_token = access_token;
         let mut new_tokens: Option<crate::oauth::TokenResponse> = None;
 
-        let client = usage_client();
+        let client = crate::proxy_nodes::http_client_for_token(
+            &current_token,
+            refresh_lock_key.as_deref(),
+        )?;
         // 与官方 codex CLI 完全同形态的 UA / originator（codex_ua 模块统一构造）。
         let user_agent = crate::codex_ua::codex_user_agent();
         let build_request = |at: &str, aid: &Option<String>| {
@@ -1655,7 +1658,7 @@ pub async fn send_referral_invite(
         "emails": emails,
     });
 
-    let client = usage_client();
+    let client = crate::proxy_nodes::http_client_for_token(access_token, None)?;
     let mut req = client
         .post("https://chatgpt.com/backend-api/wham/referrals/invite")
         .header("Authorization", format!("Bearer {}", access_token))
@@ -1919,7 +1922,7 @@ pub(crate) async fn consume_reset_credit_with_request_id(
 ) -> Result<ResetCreditResult, String> {
     let body = serde_json::json!({ "redeem_request_id": redeem_request_id });
 
-    let client = usage_client();
+    let client = crate::proxy_nodes::http_client_for_token(access_token, None)?;
     let mut req = client
         .post("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume")
         .header("Authorization", format!("Bearer {}", access_token))

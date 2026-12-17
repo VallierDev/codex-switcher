@@ -164,7 +164,8 @@ pub async fn refresh_access_token_locked(
     // 先尝试调用方传入的 token。若它是在排队等锁期间被前一个调用消费掉的，
     // OpenAI 会明确返回 refresh_token_reused；此时才使用本进程最近成功轮换出的
     // token 重试，避免把一次并发冲突扩大成账号失效，同时不影响重新登录后的新 rt。
-    let mut result = refresh_access_token(refresh_token).await;
+    let client = crate::proxy_nodes::http_client_for_account_id(account_id)?;
+    let mut result = refresh_access_token_with_client(&client, refresh_token).await;
     if result
         .as_ref()
         .err()
@@ -174,7 +175,7 @@ pub async fn refresh_access_token_locked(
         if let Some(latest) =
             latest_rotated_refresh_token(account_id).filter(|latest| latest != refresh_token)
         {
-            result = refresh_access_token(&latest).await;
+            result = refresh_access_token_with_client(&client, &latest).await;
         }
     }
     if let Ok(ref tokens) = result {
@@ -210,7 +211,8 @@ pub async fn refresh_access_token_locked_fresh(
             .ok_or_else(|| "缺 refresh_token".to_string())?
     };
 
-    let mut res = refresh_access_token(&rt).await;
+    let client = crate::proxy_nodes::http_client_for_account_id(account_id)?;
+    let mut res = refresh_access_token_with_client(&client, &rt).await;
     if res
         .as_ref()
         .err()
@@ -220,7 +222,7 @@ pub async fn refresh_access_token_locked_fresh(
         if let Some(latest) =
             latest_rotated_refresh_token(account_id).filter(|latest| latest != &rt)
         {
-            res = refresh_access_token(&latest).await;
+            res = refresh_access_token_with_client(&client, &latest).await;
         }
     }
 
@@ -244,8 +246,15 @@ pub async fn refresh_access_token_locked_fresh(
     res
 }
 
-/// 使用刷新令牌获取新访问令牌
+/// 使用刷新令牌获取新访问令牌（默认客户端，供无账号上下文调用）
 pub async fn refresh_access_token(refresh_token: &str) -> Result<TokenResponse, String> {
+    refresh_access_token_with_client(token_client(), refresh_token).await
+}
+
+async fn refresh_access_token_with_client(
+    client: &reqwest::Client,
+    refresh_token: &str,
+) -> Result<TokenResponse, String> {
     let params = [
         ("grant_type", "refresh_token"),
         ("client_id", CLIENT_ID),
@@ -253,17 +262,10 @@ pub async fn refresh_access_token(refresh_token: &str) -> Result<TokenResponse, 
         ("scope", "openid profile email offline_access"),
     ];
 
-    // 关键：之前没 timeout，OpenAI 边缘把这个账号 hang 住时整条 quota 刷新永久卡死。
-    // 15s 是经验值：正常 < 1s 完成，10s+ 基本可以判定为边缘节流/限流。
-    //
-    // 网络重试：Server 经 192.168.2.250→38 出口到 auth.openai.com，send 层抖动
-    // （"error sending request" / 超时 / 连接重置）是常态。send 失败说明请求多半没到
-    // OpenAI、rt 没被消耗，重试是安全的；且能避免上层把网络抖动误判成 token 失效。
-    // 只对 send 层错误重试，HTTP 已返回（含 invalid_grant 拒绝）一律不重试。
     let mut last_err = String::new();
     let mut response = None;
     for attempt in 0..3 {
-        match token_client()
+        match client
             .post(TOKEN_URL)
             .header("Content-Type", "application/x-www-form-urlencoded")
             // 真 codex 的 token 请求走 default_client，必带 originator + UA；对齐之。

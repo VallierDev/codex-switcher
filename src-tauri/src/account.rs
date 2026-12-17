@@ -992,6 +992,7 @@ impl AccountStore {
         if crate::relay_catalog::ensure_currents(&mut store) {
             let _ = store.save();
         }
+        crate::proxy_nodes::sync_account_bindings(&store.accounts);
 
         store
     }
@@ -1447,6 +1448,7 @@ impl AccountStore {
             serde_json::to_string_pretty(self).map_err(|e| format!("序列化失败: {}", e))?;
 
         write_text_secure(&path, &content)?;
+        crate::proxy_nodes::sync_account_bindings(&self.accounts);
 
         Ok(())
     }
@@ -1787,6 +1789,7 @@ impl AccountStore {
                 updated_ids.push(aid.clone());
             }
         }
+        crate::proxy_nodes::sync_account_bindings(&self.accounts);
         Ok(updated_ids)
     }
 

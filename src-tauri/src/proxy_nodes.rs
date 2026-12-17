@@ -339,6 +339,141 @@ pub async fn connect_via_socks5(
     Ok(stream)
 }
 
+#[derive(Default)]
+struct AccountBindingRegistry {
+    by_id: HashMap<String, (String, Option<String>)>,
+    by_email: HashMap<String, Option<String>>,
+}
+
+static ACCOUNT_BINDINGS: LazyLock<Mutex<AccountBindingRegistry>> =
+    LazyLock::new(|| Mutex::new(AccountBindingRegistry::default()));
+
+static ISOLATED_HTTP_CLIENTS: LazyLock<Mutex<HashMap<(String, String), reqwest::Client>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Keep the process-global account -> (email, proxy_node) table synced so background
+/// `usage.rs` and `oauth.rs` requests automatically exit via each account's own node
+/// and isolated per-email TCP/TLS connection pool.
+pub fn sync_account_bindings(accounts: &HashMap<String, crate::account::Account>) {
+    let mut by_id = HashMap::new();
+    let mut by_email: HashMap<String, Option<String>> = HashMap::new();
+    for (id, acc) in accounts {
+        if !acc.is_chatgpt_oauth() {
+            continue;
+        }
+        let email_key = normalize_email_key(&acc.name).unwrap_or_else(|| id.clone());
+        let node = acc
+            .proxy_node
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        by_id.insert(id.clone(), (email_key.clone(), node.clone()));
+        if node.is_some() || !by_email.contains_key(&email_key) {
+            by_email.insert(email_key, node);
+        }
+    }
+    if let Ok(mut guard) = ACCOUNT_BINDINGS.lock() {
+        guard.by_id = by_id;
+        guard.by_email = by_email;
+    }
+}
+
+pub fn email_from_jwt(token: &str) -> Option<String> {
+    use base64::Engine as _;
+    let payload_b64 = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .ok()?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    let raw = val
+        .get("https://api.openai.com/profile")
+        .and_then(|p| p.get("email"))
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("email").and_then(|v| v.as_str()))?;
+    normalize_email_key(raw)
+}
+
+fn build_isolated_http_client(
+    email_key: &str,
+    proxy_node: Option<&str>,
+) -> Result<reqwest::Client, String> {
+    let route_key = match proxy_node.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(node_name) => {
+            let Some(proxy_url) = proxy_url_for(node_name) else {
+                return Err(format!(
+                    "账号绑定的出口节点 {} 不在本地节点表 nodes.json 中（fail-closed，禁止回退默认 IP）",
+                    node_name
+                ));
+            };
+            proxy_url
+        }
+        None => "default".to_string(),
+    };
+    let cache_key = (email_key.to_string(), route_key.clone());
+    if let Ok(cache) = ISOLATED_HTTP_CLIENTS.lock() {
+        if let Some(client) = cache.get(&cache_key) {
+            return Ok(client.clone());
+        }
+    }
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(6))
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .pool_max_idle_per_host(4);
+    if route_key != "default" {
+        let proxy = reqwest::Proxy::all(&route_key)
+            .map_err(|e| format!("proxy node ({route_key}) invalid: {e}"))?;
+        builder = builder.proxy(proxy);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("build isolated http client failed: {e}"))?;
+    if let Ok(mut cache) = ISOLATED_HTTP_CLIENTS.lock() {
+        cache.insert(cache_key, client.clone());
+    }
+    Ok(client)
+}
+
+/// Return a per-email isolated `reqwest::Client` routed through the account's bound
+/// `proxy_node` (fail-closed if bound node is missing from `nodes.json`).
+pub fn http_client_for_account_id(account_id: &str) -> Result<reqwest::Client, String> {
+    let binding = ACCOUNT_BINDINGS
+        .lock()
+        .ok()
+        .and_then(|g| g.by_id.get(account_id).cloned());
+    let (email_key, node) = match binding {
+        Some((email, node)) => (email, node),
+        None => (account_id.to_string(), None),
+    };
+    build_isolated_http_client(&email_key, node.as_deref())
+}
+
+/// Return a per-email isolated `reqwest::Client` resolved from `fallback_account_id`
+/// or the JWT `email` claim in `access_token`, routed through its bound `proxy_node`.
+pub fn http_client_for_token(
+    access_token: &str,
+    fallback_account_id: Option<&str>,
+) -> Result<reqwest::Client, String> {
+    if let Some(aid) = fallback_account_id.filter(|s| !s.is_empty()) {
+        if let Some((email, node)) = ACCOUNT_BINDINGS
+            .lock()
+            .ok()
+            .and_then(|g| g.by_id.get(aid).cloned())
+        {
+            return build_isolated_http_client(&email, node.as_deref());
+        }
+    }
+    if let Some(email) = email_from_jwt(access_token) {
+        let node = ACCOUNT_BINDINGS
+            .lock()
+            .ok()
+            .and_then(|g| g.by_email.get(&email).cloned())
+            .flatten();
+        return build_isolated_http_client(&email, node.as_deref());
+    }
+    build_isolated_http_client("__anon__", None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +530,22 @@ mod tests {
         );
         assert!(!map.contains_key("archived@gmail.com"));
         let _ = fs::remove_file(cpm_path);
+    }
+
+    #[test]
+    fn jwt_email_extraction_and_fail_closed_binding() {
+        use base64::Engine as _;
+        let payload = serde_json::json!({
+            "https://api.openai.com/profile": { "email": "User.Test@Example.COM" }
+        })
+        .to_string();
+        let jwt = format!(
+            "eyJ0eXAiOiJKV1QifQ.{}.sig",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
+        );
+        assert_eq!(email_from_jwt(&jwt).as_deref(), Some("user.test@example.com"));
+        // Bound to a disallowed/nonexistent node must fail closed.
+        let err = build_isolated_http_client("user.test@example.com", Some("Self-199-osaka")).unwrap_err();
+        assert!(err.contains("fail-closed"));
     }
 }

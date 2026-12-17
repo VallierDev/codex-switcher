@@ -6247,6 +6247,7 @@ fn build_upstream_headers(
             || lower == "transfer-encoding"
             || lower == "trailer"
             || lower == "accept-encoding"
+            || lower == "cookie"
         {
             continue;
         }
@@ -7325,36 +7326,58 @@ fn account_proxy_node_name(state: &ProxyState, account_id: Option<&str>) -> Opti
     })
 }
 
-/// 按账号绑定的出口代理节点返回独立 HTTP/1.1 Client；
-/// 未绑定节点（`None`）时返回默认 `chatgpt_http_client`（走当前 Clash Verge ChatGPT 节点）；
+/// 按账号（邮箱 + 绑定出口节点）返回独立 HTTP/1.1 Client，杜绝不同邮箱复用同一条 TCP/TLS Keep-Alive 连接；
+/// 未绑定节点（`None`）时走默认系统/Clash 路由，但仍按邮箱隔离连接池；
 /// 已绑定但本地节点表缺失时 fail-closed 返回错误，绝不静默回退默认 IP。
 fn chatgpt_http_client_for_account(
     state: &ProxyState,
     account_id: Option<&str>,
 ) -> Result<Client, String> {
-    let Some(node_name) = account_proxy_node_name(state, account_id) else {
-        return Ok(state.chatgpt_http_client.clone());
+    let email_key = account_id
+        .and_then(|aid| {
+            state.store.lock().ok().and_then(|s| {
+                s.accounts.get(aid).map(|acc| {
+                    crate::proxy_nodes::normalize_email_key(&acc.name)
+                        .unwrap_or_else(|| aid.to_string())
+                })
+            })
+        })
+        .unwrap_or_else(|| "__default__".to_string());
+    let node_name = account_proxy_node_name(state, account_id);
+    let route_key = match node_name.as_deref() {
+        Some(node) => {
+            let Some(proxy_url) = crate::proxy_nodes::proxy_url_for(node) else {
+                return Err(format!(
+                    "账号绑定的出口节点 {} 不在本地节点表 nodes.json 中（fail-closed，禁止回退默认 IP）",
+                    node
+                ));
+            };
+            proxy_url
+        }
+        None => {
+            if email_key == "__default__" {
+                return Ok(state.chatgpt_http_client.clone());
+            }
+            "default".to_string()
+        }
     };
-    let Some(proxy_url) = crate::proxy_nodes::proxy_url_for(&node_name) else {
-        return Err(format!(
-            "账号绑定的出口节点 {} 不在本地节点表 nodes.json 中（fail-closed，禁止回退默认 IP）",
-            node_name
-        ));
-    };
+    let cache_key = format!("{email_key}|{route_key}");
     if let Ok(cache) = state.account_proxy_clients.lock() {
-        if let Some(client) = cache.get(&proxy_url) {
+        if let Some(client) = cache.get(&cache_key) {
             return Ok(client.clone());
         }
     }
-    let proxy = reqwest::Proxy::all(&proxy_url)
-        .map_err(|e| format!("proxy node {node_name} ({proxy_url}) invalid: {e}"))?;
-    let client = Client::builder()
-        .http1_only()
-        .proxy(proxy)
+    let mut builder = Client::builder().http1_only();
+    if route_key != "default" {
+        let proxy = reqwest::Proxy::all(&route_key)
+            .map_err(|e| format!("proxy node ({route_key}) invalid: {e}"))?;
+        builder = builder.proxy(proxy);
+    }
+    let client = builder
         .build()
-        .map_err(|e| format!("proxy node {node_name} http client build failed: {e}"))?;
+        .map_err(|e| format!("proxy client ({cache_key}) build failed: {e}"))?;
     if let Ok(mut cache) = state.account_proxy_clients.lock() {
-        cache.insert(proxy_url, client.clone());
+        cache.insert(cache_key, client.clone());
     }
     Ok(client)
 }

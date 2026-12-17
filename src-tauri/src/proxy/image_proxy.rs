@@ -58,10 +58,50 @@ pub(super) struct ImageLimits {
     proxy_cooldowns: BTreeMap<String, i64>,
     #[serde(skip)]
     recent_failures: BTreeMap<String, u32>,
+    #[serde(skip)]
+    in_flight: BTreeMap<String, usize>,
 }
 
 const PROXY_CONNECT_COOLDOWN_SECS: i64 = 300;
 const FORBIDDEN_COOLDOWN_SECS: i64 = 1800;
+/// Soft per-account concurrency before spilling burst traffic to other healthy accounts
+/// (including 5h shared pool) so a single 24h account never bottlenecks cluster throughput.
+const SOFT_CONCURRENCY_PER_ACCOUNT: usize = 3;
+/// Pro accounts have ~9x daily image capacity (~1,900/24h); give them full 5-way soft concurrency.
+const PRO_SOFT_CONCURRENCY: usize = 5;
+/// Push harder on a 24h dedicated account when it is within 2 hours of resetting.
+const EXPIRING_SOON_SECS: i64 = 2 * 3600;
+const EXPIRING_SOON_SOFT_CONCURRENCY: usize = 5;
+
+struct ImageInFlightGuard<'a> {
+    limits: &'a Mutex<ImageLimits>,
+    id: String,
+}
+
+impl<'a> ImageInFlightGuard<'a> {
+    fn acquire(limits: &'a Mutex<ImageLimits>, id: &str) -> Self {
+        if let Ok(mut guard) = limits.lock() {
+            *guard.in_flight.entry(id.to_string()).or_insert(0) += 1;
+        }
+        Self {
+            limits,
+            id: id.to_string(),
+        }
+    }
+}
+
+impl Drop for ImageInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.limits.lock() {
+            if let Some(cnt) = guard.in_flight.get_mut(&self.id) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    guard.in_flight.remove(&self.id);
+                }
+            }
+        }
+    }
+}
 
 /// True when the transport error occurred during SOCKS5/TCP/TLS connect before
 /// OpenAI could possibly have accepted the image generation job.
@@ -438,19 +478,34 @@ impl ImageLimits {
 
     /// Lower key = preferred for the next image request:
     /// 1) fewer consecutive recent failures (broken/403/timeout accounts never starve healthy ones)
-    /// 2) pool tier: 24h dedicated (0) -> unknown (1) -> 5h shared (2)
-    /// 3) within 24h dedicated: soonest expiring active window (`reset_at`) first
-    /// 4) lower fresh used_percent (tenths of a percent)
-    /// 5) fewer confirmed images in the last 24h (handles lagging headers)
-    /// 6) least recently dispatched (spreads concurrent bursts round-robin)
-    fn balance_key(&self, id: &str, now: i64) -> (u32, u8, i64, u32, usize, u64) {
+    /// 2) not yet at soft concurrency cap (0 = has headroom, 1 = saturated -> spill burst to idle accounts for speed)
+    /// 3) pool tier: 24h dedicated (0) -> unknown (1) -> 5h shared (2)
+    /// 4) within 24h dedicated: soonest expiring active window (`reset_at`) first
+    /// 5) lower fresh used_percent (tenths of a percent)
+    /// 6) fewer confirmed images in the last 24h (handles lagging headers)
+    /// 7) least recently dispatched (spreads concurrent bursts round-robin)
+    fn balance_key(&self, id: &str, now: i64) -> (u32, u8, u8, i64, u32, usize, u64) {
         let failures = self.recent_failures.get(id).copied().unwrap_or(0);
         let tier = self.pool_tier(id);
         let expiry = self.expiry_priority(id, tier, now);
+        let in_flight = self.in_flight.get(id).copied().unwrap_or(0);
+        let is_pro = self
+            .samples
+            .get(id)
+            .and_then(|s| s.last())
+            .is_some_and(|s| s.plan.eq_ignore_ascii_case("pro"));
+        let soft_cap = if is_pro {
+            PRO_SOFT_CONCURRENCY
+        } else if tier == 0 && expiry != i64::MAX && expiry - now <= EXPIRING_SOON_SECS {
+            EXPIRING_SOON_SOFT_CONCURRENCY
+        } else {
+            SOFT_CONCURRENCY_PER_ACCOUNT
+        };
+        let saturated = u8::from(in_flight >= soft_cap);
         let used_tenths = (self.fresh_used_percent(id, now).clamp(0.0, 100.0) * 10.0).round() as u32;
         let generated = self.generated_24h(id, now);
         let last_seq = self.last_dispatched.get(id).copied().unwrap_or(0);
-        (failures, tier, expiry, used_tenths, generated, last_seq)
+        (failures, saturated, tier, expiry, used_tenths, generated, last_seq)
     }
 
     fn mark_dispatched(&mut self, id: &str) {
@@ -907,6 +962,7 @@ pub(super) async fn handle(
             };
         };
         tried.insert(id.clone());
+        let _in_flight_guard = ImageInFlightGuard::acquire(&state.image_limits, &id);
         let access_token = match token(state, &id, false).await {
             Ok(token) => token,
             Err(_) => {
@@ -1940,6 +1996,21 @@ mod tests {
         assert_eq!(
             select_balanced(&limits, &ids, &tried, now).as_deref(),
             Some("shared_5h")
+        );
+
+        // When the only available 24h account reaches soft concurrency, burst traffic spills
+        // over to an idle 5h shared account for speed instead of queuing behind one account.
+        let pair: Vec<String> = vec!["ded_later".into(), "shared_5h".into()];
+        limits.in_flight.insert("ded_later".into(), SOFT_CONCURRENCY_PER_ACCOUNT);
+        assert_eq!(
+            select_balanced(&limits, &pair, &HashSet::new(), now).as_deref(),
+            Some("shared_5h")
+        );
+        // Once in_flight drops below soft cap, 24h dedicated resumes priority immediately.
+        limits.in_flight.insert("ded_later".into(), SOFT_CONCURRENCY_PER_ACCOUNT - 1);
+        assert_eq!(
+            select_balanced(&limits, &pair, &HashSet::new(), now).as_deref(),
+            Some("ded_later")
         );
     }
 
