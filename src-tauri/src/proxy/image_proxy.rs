@@ -821,40 +821,55 @@ pub(super) async fn handle(
     let mut last_auth_error = None;
     let mut last_connect_error = None;
     loop {
-        let id = match state.image_limits.lock() {
+        let next_id = match state.image_limits.lock() {
             Ok(mut limits) => {
                 let now = Utc::now().timestamp();
-                match select_balanced(&limits, &ids, &tried, now) {
-                    Some(id) => {
-                        limits.mark_dispatched(&id);
-                        id
-                    }
-                    None => {
-                        if let Some(err_resp) = last_connect_error { return err_resp; }
-                        if last_auth_error.is_some() { return last_auth_error.unwrap(); }
-                        let mut event = history_template(
-                            state,
-                            &request_id,
-                            if ids.len() == 1 { &ids[0] } else { "" },
-                            path,
-                            headers,
-                            body,
-                        );
-                        if event.account_id.is_empty() {
-                            event.account_name = "Account pool".into();
-                        }
-                        event.outcome = "local_block".into();
-                        event.status = Some(429);
-                        event.resets_at = ids
-                            .iter()
-                            .filter_map(|id| limits.blocked_until(id, now))
-                            .min();
-                        crate::image_history::append(&event);
-                        return last_auth_error.unwrap_or_else(|| exhausted(&limits, &ids, now));
-                    }
+                if let Some(id) = select_balanced(&limits, &ids, &tried, now) {
+                    limits.mark_dispatched(&id);
+                    Some(id)
+                } else {
+                    None
                 }
             }
             Err(_) => return error_response(StatusCode::SERVICE_UNAVAILABLE, "生图限额锁不可用"),
+        };
+        let Some(id) = next_id else {
+            if let Some(err_resp) = last_connect_error {
+                return err_resp;
+            }
+            if let Some(err_resp) = last_auth_error {
+                return err_resp;
+            }
+            if let Some(resp) =
+                try_responses_fallback(state, path, headers, body, &ids, &request_id).await
+            {
+                return resp;
+            }
+            return match state.image_limits.lock() {
+                Ok(limits) => {
+                    let now = Utc::now().timestamp();
+                    let mut event = history_template(
+                        state,
+                        &request_id,
+                        if ids.len() == 1 { &ids[0] } else { "" },
+                        path,
+                        headers,
+                        body,
+                    );
+                    if event.account_id.is_empty() {
+                        event.account_name = "Account pool".into();
+                    }
+                    event.outcome = "local_block".into();
+                    event.status = Some(429);
+                    event.resets_at = ids
+                        .iter()
+                        .filter_map(|id| limits.blocked_until(id, now))
+                        .min();
+                    crate::image_history::append(&event);
+                    exhausted(&limits, &ids, now)
+                }
+                Err(_) => error_response(StatusCode::SERVICE_UNAVAILABLE, "生图限额锁不可用"),
+            };
         };
         tried.insert(id.clone());
         let access_token = match token(state, &id, false).await {
@@ -1034,6 +1049,474 @@ pub(super) async fn handle(
             return builder.body(full_body(raw)).unwrap();
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedImageRequest {
+    prompt: String,
+    input_images: Vec<String>,
+    size: Option<String>,
+    quality: Option<String>,
+    background: Option<String>,
+    output_format: Option<String>,
+}
+
+fn push_image_value(out: &mut Vec<String>, val: &serde_json::Value) {
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(s.to_string());
+    } else if let Some(obj) = val.as_object() {
+        if let Some(url) = obj
+            .get("image_url")
+            .or_else(|| obj.get("url"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(url.to_string());
+        } else if let Some(b64) = obj
+            .get("b64_json")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if b64.starts_with("data:") {
+                out.push(b64.to_string());
+            } else {
+                out.push(format!("data:image/png;base64,{b64}"));
+            }
+        }
+    } else if let Some(arr) = val.as_array() {
+        for item in arr {
+            push_image_value(out, item);
+        }
+    }
+}
+
+fn parse_multipart_boundary(content_type: &str) -> Option<String> {
+    for part in content_type.split(';').skip(1) {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed
+            .strip_prefix("boundary=")
+            .or_else(|| trimmed.strip_prefix("BOUNDARY="))
+        {
+            let b = val.trim().trim_matches('"');
+            if !b.is_empty() {
+                return Some(b.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_multipart_image_request(body: &[u8], boundary: &str) -> Option<ParsedImageRequest> {
+    use base64::Engine as _;
+    let delim = format!("--{boundary}").into_bytes();
+    let mut parts: Vec<&[u8]> = Vec::new();
+    let mut pos = 0;
+    while pos < body.len() {
+        let Some(rel) = body[pos..]
+            .windows(delim.len())
+            .position(|w| w == delim.as_slice())
+        else {
+            break;
+        };
+        let start = pos + rel + delim.len();
+        if !parts.is_empty() {
+            // Trim trailing \r\n before the next boundary
+            let prev = parts.last_mut().unwrap();
+            let end_idx = pos + rel;
+            let slice_start = prev.as_ptr() as usize - body.as_ptr() as usize;
+            let mut slice_end = end_idx;
+            if slice_end >= slice_start + 2 && &body[slice_end - 2..slice_end] == b"\r\n" {
+                slice_end -= 2;
+            }
+            *prev = &body[slice_start..slice_end];
+        }
+        if start + 2 <= body.len() && &body[start..start + 2] == b"--" {
+            break;
+        }
+        let next_start = if start + 2 <= body.len() && &body[start..start + 2] == b"\r\n" {
+            start + 2
+        } else {
+            start
+        };
+        parts.push(&body[next_start..]);
+        pos = next_start;
+    }
+
+    let mut prompt = String::new();
+    let mut input_images = Vec::new();
+    let mut size = None;
+    let mut quality = None;
+    let mut background = None;
+    let mut output_format = None;
+
+    for part in parts {
+        let Some(hdr_end) = part.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let hdr_str = String::from_utf8_lossy(&part[..hdr_end]);
+        let content = &part[hdr_end + 4..];
+        let mut field_name = None;
+        let mut mime = None;
+        for line in hdr_str.lines() {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("content-disposition:") {
+                if let Some(idx) = line.find("name=\"") {
+                    let rest = &line[idx + 6..];
+                    if let Some(end) = rest.find('"') {
+                        field_name = Some(rest[..end].to_string());
+                    }
+                }
+            } else if lower.starts_with("content-type:") {
+                if let Some((_, v)) = line.split_once(':') {
+                    let ct = v.trim();
+                    if !ct.is_empty() {
+                        mime = Some(ct.to_string());
+                    }
+                }
+            }
+        }
+        let Some(name) = field_name else { continue };
+        match name.as_str() {
+            "prompt" => prompt = String::from_utf8_lossy(content).trim().to_string(),
+            "size" => size = Some(String::from_utf8_lossy(content).trim().to_string()).filter(|s| !s.is_empty()),
+            "quality" => quality = Some(String::from_utf8_lossy(content).trim().to_string()).filter(|s| !s.is_empty()),
+            "background" => background = Some(String::from_utf8_lossy(content).trim().to_string()).filter(|s| !s.is_empty()),
+            "output_format" => output_format = Some(String::from_utf8_lossy(content).trim().to_string()).filter(|s| !s.is_empty()),
+            "image" | "image[]" | "images" | "images[]" => {
+                if !content.is_empty() {
+                    let ct = mime.unwrap_or_else(|| "image/png".to_string());
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(content);
+                    input_images.push(format!("data:{ct};base64,{b64}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if prompt.is_empty() {
+        return None;
+    }
+    Some(ParsedImageRequest {
+        prompt,
+        input_images,
+        size,
+        quality,
+        background,
+        output_format,
+    })
+}
+
+fn parse_image_request(headers: &hyper::HeaderMap, body: &Bytes) -> Option<ParsedImageRequest> {
+    let ct = headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if ct.to_ascii_lowercase().contains("multipart/form-data") {
+        let boundary = parse_multipart_boundary(ct)?;
+        return parse_multipart_image_request(body, &boundary);
+    }
+    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let prompt = val
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let mut input_images = Vec::new();
+    if let Some(imgs) = val.get("images") {
+        push_image_value(&mut input_images, imgs);
+    }
+    if let Some(img) = val.get("image") {
+        push_image_value(&mut input_images, img);
+    }
+    let str_opt = |k: &str| {
+        val.get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    Some(ParsedImageRequest {
+        prompt,
+        input_images,
+        size: str_opt("size"),
+        quality: str_opt("quality"),
+        background: str_opt("background"),
+        output_format: str_opt("output_format"),
+    })
+}
+
+fn build_responses_image_payload(req: &ParsedImageRequest) -> serde_json::Value {
+    let mut content = vec![serde_json::json!({
+        "type": "input_text",
+        "text": req.prompt,
+    })];
+    for url in &req.input_images {
+        content.push(serde_json::json!({
+            "type": "input_image",
+            "image_url": url,
+        }));
+    }
+    let mut tool = serde_json::Map::new();
+    tool.insert("type".into(), serde_json::json!("image_generation"));
+    if let Some(q) = req.quality.as_deref() {
+        if matches!(q, "low" | "medium" | "high" | "auto") {
+            tool.insert("quality".into(), serde_json::json!(q));
+        }
+    }
+    if let Some(sz) = req.size.as_deref() {
+        if matches!(sz, "1024x1024" | "1024x1536" | "1536x1024" | "auto") {
+            tool.insert("size".into(), serde_json::json!(sz));
+        }
+    }
+    if let Some(bg) = req.background.as_deref() {
+        if matches!(bg, "transparent" | "opaque" | "auto") {
+            tool.insert("background".into(), serde_json::json!(bg));
+        }
+    }
+    if let Some(fmt) = req.output_format.as_deref() {
+        if matches!(fmt, "png" | "jpeg" | "webp") {
+            tool.insert("output_format".into(), serde_json::json!(fmt));
+        }
+    }
+    serde_json::json!({
+        "model": "gpt-6.2-sol",
+        "instructions": "Use the image_generation tool to fulfill the user's image request faithfully. Always produce the image via the tool.",
+        "input": [{
+            "role": "user",
+            "content": content,
+        }],
+        "tools": [serde_json::Value::Object(tool)],
+        "tool_choice": {"type": "image_generation"},
+        "stream": true,
+        "store": false,
+    })
+}
+
+fn extract_responses_image_b64(sse_bytes: &[u8]) -> Result<Vec<String>, String> {
+    let text = String::from_utf8_lossy(sse_bytes);
+    let mut images: Vec<String> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut last_error: Option<String> = None;
+
+    for line in text.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        let Ok(obj) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        match obj.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "response.output_item.done" => {
+                if let Some(item) = obj.get("item") {
+                    if item.get("type").and_then(|v| v.as_str()) == Some("image_generation_call") {
+                        let item_id = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if let Some(b64) = item
+                            .get("result")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            if item_id.is_empty() || seen_ids.insert(item_id) {
+                                images.push(b64.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            "response.completed" => {
+                if let Some(items) = obj
+                    .get("response")
+                    .and_then(|r| r.get("output"))
+                    .and_then(|o| o.as_array())
+                {
+                    for item in items {
+                        if item.get("type").and_then(|v| v.as_str()) == Some("image_generation_call")
+                        {
+                            let item_id = item
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if let Some(b64) = item
+                                .get("result")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                if item_id.is_empty() || seen_ids.insert(item_id) {
+                                    images.push(b64.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "error" | "response.failed" => {
+                let msg = obj
+                    .get("error")
+                    .or_else(|| obj.get("response").and_then(|r| r.get("error")))
+                    .and_then(|e| e.get("code").or_else(|| e.get("message")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("responses_failed");
+                last_error = Some(msg.to_string());
+            }
+            _ => {}
+        }
+    }
+    if !images.is_empty() {
+        Ok(images)
+    } else {
+        Err(last_error.unwrap_or_else(|| "no image_generation_call result in /responses".into()))
+    }
+}
+
+fn responses_fallback_candidates(store: &AccountStore, ids: &[String]) -> Vec<String> {
+    let mut ranked: Vec<(bool, i32, i32, String)> = ids
+        .iter()
+        .filter_map(|id| {
+            let acc = store.accounts.get(id)?;
+            if !acc.is_chatgpt_oauth() || acc.is_banned || acc.is_logged_out || acc.is_token_invalid
+            {
+                return None;
+            }
+            let (is_pro, wk_left, h5_left) = match acc.cached_quota.as_ref() {
+                Some(q) => {
+                    if q.five_hour_left <= 2.0 || q.weekly_left <= 2.0 {
+                        return None;
+                    }
+                    (
+                        q.plan_type.eq_ignore_ascii_case("pro"),
+                        (q.weekly_left * 10.0).round() as i32,
+                        (q.five_hour_left * 10.0).round() as i32,
+                    )
+                }
+                None => (false, 500, 500),
+            };
+            Some((is_pro, wk_left, h5_left, id.clone()))
+        })
+        .collect();
+    // Prefer Pro first, then highest weekly remaining, then highest 5h remaining.
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    ranked.into_iter().map(|x| x.3).collect()
+}
+
+async fn try_responses_fallback(
+    state: &ProxyState,
+    path: &str,
+    headers: &hyper::HeaderMap,
+    body: &Bytes,
+    ids: &[String],
+    request_id: &str,
+) -> Option<Response<ProxyBody>> {
+    let fallback_ids = match state.store.lock() {
+        Ok(store) => {
+            if !store.settings.image_responses_fallback_enabled {
+                return None;
+            }
+            responses_fallback_candidates(&store, ids)
+        }
+        Err(_) => return None,
+    };
+    if fallback_ids.is_empty() {
+        return None;
+    }
+    let parsed = parse_image_request(headers, body)?;
+    let payload = build_responses_image_payload(&parsed);
+    let payload_bytes = Bytes::from(serde_json::to_vec(&payload).ok()?);
+    let (resp_url, host) = get_upstream(true, None, "/responses");
+    let mut resp_headers = headers_without_turn_state(&build_upstream_headers(headers, &host));
+    resp_headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    resp_headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("text/event-stream"),
+    );
+
+    for id in fallback_ids {
+        let Ok(access_token) = token(state, &id, false).await else {
+            continue;
+        };
+        let mut template = history_template(state, request_id, &id, path, headers, body);
+        template.source = "proxy_responses_fallback".into();
+        let mut attempt = crate::image_history::Attempt::start(template);
+        let response = match forward_with_token(
+            state,
+            &Method::POST,
+            &resp_url,
+            &resp_headers,
+            &payload_bytes,
+            &access_token,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                attempt.finish("unknown", None, 0, None, None);
+                eprintln!("[ImageQuota] /responses 兜底 account={} 连接失败: {}", id, err);
+                continue;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            attempt.finish("http_error", Some(status.as_u16()), 0, None, None);
+            eprintln!("[ImageQuota] /responses 兜底 account={} 返回 HTTP {}", id, status.as_u16());
+            continue;
+        }
+        let Ok(raw) = response.bytes().await else {
+            attempt.finish("unknown", Some(status.as_u16()), 0, None, None);
+            continue;
+        };
+        match extract_responses_image_b64(&raw) {
+            Ok(images) => {
+                let count = images.len();
+                attempt.finish("success", Some(200), count as u64, None, None);
+                let now = Utc::now().timestamp();
+                if let Ok(mut limits) = state.image_limits.lock() {
+                    limits.record_success(&id, count, now);
+                    let _ = limits.save_to(&ImageLimits::path());
+                }
+                println!(
+                    "[ImageQuota] account={} 通过 /responses 文本额度兜底成功出图 {} 张",
+                    id, count
+                );
+                let data: Vec<serde_json::Value> = images
+                    .into_iter()
+                    .map(|b64| serde_json::json!({ "b64_json": b64 }))
+                    .collect();
+                let out = serde_json::json!({
+                    "created": now,
+                    "data": data,
+                });
+                return Some(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(full_body(Bytes::from(out.to_string())))
+                        .unwrap(),
+                );
+            }
+            Err(err) => {
+                attempt.finish("http_error", Some(502), 0, None, None);
+                eprintln!(
+                    "[ImageQuota] /responses 兜底 account={} 未产出图片: {}",
+                    id, err
+                );
+                continue;
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1433,5 +1916,51 @@ mod tests {
         assert_eq!(sh5["estimated_remaining_images"], 195); // 260 * 75%
         assert_eq!(sh5["generated_5h"], 10);
         assert!(sh5["generated_today"].as_u64().unwrap() >= 10);
+    }
+
+    #[test]
+    fn responses_fallback_parses_json_multipart_and_extracts_sse_images() {
+        // 1) JSON /edits request with images array
+        let mut h = hyper::HeaderMap::new();
+        h.insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("application/json"),
+        );
+        let body = Bytes::from(
+            serde_json::json!({
+                "model": "gpt-image-2.5-sunburst",
+                "prompt": "add sunglasses",
+                "quality": "high",
+                "size": "1024x1024",
+                "images": [{"image_url": "data:image/png;base64,AAAA"}]
+            })
+            .to_string(),
+        );
+        let parsed = parse_image_request(&h, &body).unwrap();
+        assert_eq!(parsed.prompt, "add sunglasses");
+        assert_eq!(parsed.input_images, vec!["data:image/png;base64,AAAA"]);
+        let payload = build_responses_image_payload(&parsed);
+        assert_eq!(payload["tools"][0]["type"], "image_generation");
+        assert_eq!(payload["tools"][0]["quality"], "high");
+        assert_eq!(payload["input"][0]["content"][1]["type"], "input_image");
+
+        // 2) Multipart /edits request
+        let mut mh = hyper::HeaderMap::new();
+        mh.insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("multipart/form-data; boundary=BOUND123"),
+        );
+        let mbody = Bytes::from(
+            "--BOUND123\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nmake it blue\r\n--BOUND123\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n--BOUND123--\r\n",
+        );
+        let mparsed = parse_image_request(&mh, &mbody).unwrap();
+        assert_eq!(mparsed.prompt, "make it blue");
+        assert_eq!(mparsed.input_images.len(), 1);
+        assert!(mparsed.input_images[0].starts_with("data:image/png;base64,"));
+
+        // 3) SSE extraction
+        let sse = b"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"ig_1\",\"type\":\"image_generation_call\",\"status\":\"completed\",\"result\":\"iVBORw0KGgo=\"}}\n\n";
+        let extracted = extract_responses_image_b64(sse).unwrap();
+        assert_eq!(extracted, vec!["iVBORw0KGgo="]);
     }
 }

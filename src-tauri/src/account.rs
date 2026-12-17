@@ -52,6 +52,10 @@ pub struct AppSettings {
     #[serde(default = "default_false")]
     pub allow_auto_switch_to_free: bool,
 
+    /// 生图 `/images` 候选池全部 429 受限时，是否自动改走 `/responses` 内置 `image_generation` 工具兜底（消耗文本额度）
+    #[serde(default = "default_false")]
+    pub image_responses_fallback_enabled: bool,
+
     /// 是否启用本地代理服务器
     #[serde(default = "default_false")]
     pub proxy_enabled: bool,
@@ -338,6 +342,7 @@ impl Default for AppSettings {
             inactive_refresh_days: default_inactive_refresh_days(),
             theme_palette: default_theme_palette(),
             allow_auto_switch_to_free: false,
+            image_responses_fallback_enabled: false,
             proxy_enabled: false,
             proxy_port: default_proxy_port(),
             proxy_allow_lan: false,

@@ -21,6 +21,7 @@ interface AppSettings {
     inactive_refresh_days: number;
     theme_palette: string;
     allow_auto_switch_to_free: boolean;
+    image_responses_fallback_enabled?: boolean;
     proxy_enabled: boolean;
     proxy_port: number;
     proxy_allow_lan: boolean;
@@ -85,6 +86,7 @@ export function Settings({ accounts = [], onSetSessionAnchor }: SettingsProps = 
         inactive_refresh_days: 7,
         theme_palette: 'midnight',
         allow_auto_switch_to_free: false,
+        image_responses_fallback_enabled: false,
         proxy_enabled: false,
         proxy_port: 18080,
         proxy_allow_lan: false,
@@ -419,6 +421,23 @@ export function Settings({ accounts = [], onSetSessionAnchor }: SettingsProps = 
                             type="checkbox"
                             checked={settings.allow_auto_switch_to_free}
                             onChange={e => updateField('allow_auto_switch_to_free', e.target.checked)}
+                        />
+                        <span className="toggle-slider"></span>
+                    </label>
+                </div>
+
+                <div className="setting-item">
+                    <div className="setting-info">
+                        <span className="setting-label">生图 429 时走文本额度兜底（/responses）</span>
+                        <span className="setting-desc">
+                            关闭（默认）：仅使用 /images 生图额度池。开启后，当所有可用生图号在 /images 均 429 受限时，自动改走 /responses 内置 image_generation 工具继续出图（消耗账号的 5H / 周文本额度），并透明返回标准生图 JSON。
+                        </span>
+                    </div>
+                    <label className="toggle">
+                        <input
+                            type="checkbox"
+                            checked={settings.image_responses_fallback_enabled ?? false}
+                            onChange={e => updateField('image_responses_fallback_enabled', e.target.checked)}
                         />
                         <span className="toggle-slider"></span>
                     </label>
