@@ -3291,14 +3291,28 @@ pub fn start_quota_refresh(
                     );
                 }
 
-                expired
+                let mut batch: Vec<_> = expired
                     .into_iter()
                     .chain(bootstrap.into_iter())
                     .chain(rest.into_iter().take(batch_size as usize))
-                    .collect()
+                    .collect();
+                // 打乱刷新顺序，避免固定顺序齐射暴露多号批量扫描特征
+                for i in (1..batch.len()).rev() {
+                    let j = (rand::random::<u64>() as usize) % (i + 1);
+                    batch.swap(i, j);
+                }
+                batch
             };
 
-            for target in &targets {
+            let mut prev_email: Option<String> = None;
+            for (idx, target) in targets.iter().enumerate() {
+                let cur_email = crate::proxy_nodes::normalize_email_key(&target.name);
+                if idx > 0 && prev_email != cur_email {
+                    // 不同邮箱之间随机错峰 30~75 秒，彻底消灭同步齐射时间线特征
+                    let jitter_secs = 30 + (rand::random::<u64>() % 46);
+                    tokio::time::sleep(std::time::Duration::from_secs(jitter_secs)).await;
+                }
+                prev_email = cur_email;
                 let id = &target.id;
                 let name = &target.name;
                 println!("[QuotaRefresh] 刷新 {} ...", name);

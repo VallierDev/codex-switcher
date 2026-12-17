@@ -211,8 +211,20 @@ pub fn start(
                     .collect()
             };
 
-            // 3) 对非活跃账号执行独占保活刷新
-            for target in targets {
+            // 3) 对非活跃账号执行独占保活刷新（随机打乱顺序 + 跨邮箱随机错峰 30~75s）
+            let mut targets = targets;
+            for i in (1..targets.len()).rev() {
+                let j = (rand::random::<u64>() as usize) % (i + 1);
+                targets.swap(i, j);
+            }
+            let mut prev_email: Option<String> = None;
+            for (idx, target) in targets.into_iter().enumerate() {
+                let cur_email = crate::proxy_nodes::normalize_email_key(&target.name);
+                if idx > 0 && prev_email != cur_email {
+                    let jitter_secs = 30 + (rand::random::<u64>() % 46);
+                    tokio::time::sleep(Duration::from_secs(jitter_secs)).await;
+                }
+                prev_email = cur_email;
                 println!("[Scheduler] 非活跃账号 {} 尝试保活刷新", target.name);
 
                 match oauth::refresh_access_token_locked_fresh(&store, &target.id).await {

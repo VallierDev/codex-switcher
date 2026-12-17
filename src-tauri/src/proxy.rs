@@ -2056,6 +2056,10 @@ async fn handle_models_with_antigravity(
         reqwest::header::ACCEPT_ENCODING,
         reqwest::header::HeaderValue::from_static("identity"),
     );
+    if is_chatgpt {
+        let identity = client_identity_for_account(&state, current_account_id.as_deref());
+        unify_client_identity_headers(&mut headers, &identity);
+    }
     let client = if is_chatgpt {
         match chatgpt_http_client_for_account(&state, current_account_id.as_deref()) {
             Ok(c) => c,
@@ -6077,9 +6081,6 @@ fn derive_email_installation_id(base_id: &str, email_key: &str) -> String {
 
 fn client_identity_for_account(state: &ProxyState, account_id: Option<&str>) -> ClientIdentity {
     let mut identity = client_identity(state);
-    let Some(base_id) = identity.installation_id.as_deref() else {
-        return identity;
-    };
     let email_key = account_id.and_then(|aid| {
         state.store.lock().ok().and_then(|store| {
             store
@@ -6089,7 +6090,11 @@ fn client_identity_for_account(state: &ProxyState, account_id: Option<&str>) -> 
         })
     });
     if let Some(email) = email_key {
-        identity.installation_id = Some(derive_email_installation_id(base_id, &email));
+        if let Some(base_id) = identity.installation_id.as_deref() {
+            identity.installation_id = Some(derive_email_installation_id(base_id, &email));
+        }
+        let (os, _) = crate::codex_ua::device_profile_for_email(&email);
+        identity.os = Some(os.to_string());
     }
     identity
 }
@@ -6271,6 +6276,7 @@ fn build_upstream_headers(
             || lower == WORKER_ROUTE_HEADER
             || lower == WORKER_FOLLOW_CURRENT_HEADER
             || lower == "x-pi-agent-sdk"
+            || lower.starts_with("x-stainless-")
         {
             continue;
         }

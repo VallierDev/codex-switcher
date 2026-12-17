@@ -434,6 +434,14 @@ fn build_isolated_http_client(
     Ok(client)
 }
 
+/// Look up the normalized email key for a store account ID from the synced registry.
+pub fn email_for_account_id(account_id: &str) -> Option<String> {
+    ACCOUNT_BINDINGS
+        .lock()
+        .ok()
+        .and_then(|g| g.by_id.get(account_id).map(|(email, _)| email.clone()))
+}
+
 /// Return a per-email isolated `reqwest::Client` routed through the account's bound
 /// `proxy_node` (fail-closed if bound node is missing from `nodes.json`).
 pub fn http_client_for_account_id(account_id: &str) -> Result<reqwest::Client, String> {

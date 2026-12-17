@@ -165,7 +165,8 @@ pub async fn refresh_access_token_locked(
     // OpenAI 会明确返回 refresh_token_reused；此时才使用本进程最近成功轮换出的
     // token 重试，避免把一次并发冲突扩大成账号失效，同时不影响重新登录后的新 rt。
     let client = crate::proxy_nodes::http_client_for_account_id(account_id)?;
-    let mut result = refresh_access_token_with_client(&client, refresh_token).await;
+    let ua = crate::codex_ua::codex_user_agent_for_account_id(account_id);
+    let mut result = refresh_access_token_with_client(&client, &ua, refresh_token).await;
     if result
         .as_ref()
         .err()
@@ -175,7 +176,7 @@ pub async fn refresh_access_token_locked(
         if let Some(latest) =
             latest_rotated_refresh_token(account_id).filter(|latest| latest != refresh_token)
         {
-            result = refresh_access_token_with_client(&client, &latest).await;
+            result = refresh_access_token_with_client(&client, &ua, &latest).await;
         }
     }
     if let Ok(ref tokens) = result {
@@ -212,7 +213,8 @@ pub async fn refresh_access_token_locked_fresh(
     };
 
     let client = crate::proxy_nodes::http_client_for_account_id(account_id)?;
-    let mut res = refresh_access_token_with_client(&client, &rt).await;
+    let ua = crate::codex_ua::codex_user_agent_for_account_id(account_id);
+    let mut res = refresh_access_token_with_client(&client, &ua, &rt).await;
     if res
         .as_ref()
         .err()
@@ -222,7 +224,7 @@ pub async fn refresh_access_token_locked_fresh(
         if let Some(latest) =
             latest_rotated_refresh_token(account_id).filter(|latest| latest != &rt)
         {
-            res = refresh_access_token_with_client(&client, &latest).await;
+            res = refresh_access_token_with_client(&client, &ua, &latest).await;
         }
     }
 
@@ -248,11 +250,17 @@ pub async fn refresh_access_token_locked_fresh(
 
 /// 使用刷新令牌获取新访问令牌（默认客户端，供无账号上下文调用）
 pub async fn refresh_access_token(refresh_token: &str) -> Result<TokenResponse, String> {
-    refresh_access_token_with_client(token_client(), refresh_token).await
+    refresh_access_token_with_client(
+        token_client(),
+        crate::codex_ua::codex_user_agent(),
+        refresh_token,
+    )
+    .await
 }
 
 async fn refresh_access_token_with_client(
     client: &reqwest::Client,
+    user_agent: &str,
     refresh_token: &str,
 ) -> Result<TokenResponse, String> {
     let params = [
@@ -269,7 +277,7 @@ async fn refresh_access_token_with_client(
             .post(TOKEN_URL)
             .header("Content-Type", "application/x-www-form-urlencoded")
             // 真 codex 的 token 请求走 default_client，必带 originator + UA；对齐之。
-            .header("User-Agent", crate::codex_ua::codex_user_agent())
+            .header("User-Agent", user_agent)
             .header("originator", crate::codex_ua::CODEX_ORIGINATOR)
             .timeout(Duration::from_secs(15))
             .form(&params)

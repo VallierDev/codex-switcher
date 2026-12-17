@@ -180,11 +180,12 @@ impl UsageFetcher {
         account_id: &str,
     ) -> Option<(Option<String>, Option<String>)> {
         let client = crate::proxy_nodes::http_client_for_token(access_token, None).ok()?;
+        let ua = crate::codex_ua::codex_user_agent_for_token(access_token, None);
         let resp = client
             .get("https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27")
             .header("Authorization", format!("Bearer {}", access_token))
             .header("ChatGPT-Account-Id", account_id)
-            .header("User-Agent", crate::codex_ua::codex_user_agent())
+            .header("User-Agent", ua)
             .header("originator", crate::codex_ua::CODEX_ORIGINATOR)
             .header("Accept", "application/json")
             .timeout(Duration::from_secs(10))
@@ -292,15 +293,18 @@ impl UsageFetcher {
             &current_token,
             refresh_lock_key.as_deref(),
         )?;
-        // 与官方 codex CLI 完全同形态的 UA / originator（codex_ua 模块统一构造）。
-        let user_agent = crate::codex_ua::codex_user_agent();
+        // 按邮箱固定派生独立设备画像 UA，避免多号共用同一 OS/终端指纹。
+        let user_agent = crate::codex_ua::codex_user_agent_for_token(
+            &current_token,
+            refresh_lock_key.as_deref(),
+        );
         let build_request = |at: &str, aid: &Option<String>| {
             // 12s 是经验值：正常 < 2s，5s+ 已经是慢路径，>12s 基本可以判定为节流/超时。
             // 之前 30s 让 "刷新全部" 的尾延迟被个别慢账号拖很久。
             let mut req = client
                 .get("https://chatgpt.com/backend-api/wham/usage")
                 .header("Authorization", format!("Bearer {}", at))
-                .header("User-Agent", user_agent)
+                .header("User-Agent", &user_agent)
                 .header("originator", crate::codex_ua::CODEX_ORIGINATOR)
                 .header("Accept", "application/json")
                 .timeout(Duration::from_secs(12));
@@ -1659,10 +1663,11 @@ pub async fn send_referral_invite(
     });
 
     let client = crate::proxy_nodes::http_client_for_token(access_token, None)?;
+    let ua = crate::codex_ua::codex_user_agent_for_token(access_token, None);
     let mut req = client
         .post("https://chatgpt.com/backend-api/wham/referrals/invite")
         .header("Authorization", format!("Bearer {}", access_token))
-        .header("User-Agent", crate::codex_ua::codex_user_agent())
+        .header("User-Agent", ua)
         .header("originator", crate::codex_ua::CODEX_ORIGINATOR)
         .header("Accept", "application/json")
         .header("Content-Type", "application/json")
@@ -1923,10 +1928,11 @@ pub(crate) async fn consume_reset_credit_with_request_id(
     let body = serde_json::json!({ "redeem_request_id": redeem_request_id });
 
     let client = crate::proxy_nodes::http_client_for_token(access_token, None)?;
+    let ua = crate::codex_ua::codex_user_agent_for_token(access_token, None);
     let mut req = client
         .post("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume")
         .header("Authorization", format!("Bearer {}", access_token))
-        .header("User-Agent", crate::codex_ua::codex_user_agent())
+        .header("User-Agent", ua)
         .header("originator", crate::codex_ua::CODEX_ORIGINATOR)
         .header("Accept", "application/json")
         .header("Content-Type", "application/json")

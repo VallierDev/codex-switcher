@@ -45,6 +45,67 @@ pub fn codex_user_agent() -> &'static str {
     .as_str()
 }
 
+/// Curated realistic developer OS + terminal profiles, deterministically assigned per email
+/// so different accounts look like distinct developer machines while each email stays consistent.
+const EMAIL_DEVICE_PROFILES: &[(&str, &str)] = &[
+    ("Mac OS 15.5; arm64", "iTerm.app"),
+    ("Mac OS 15.4.1; arm64", "Apple_Terminal"),
+    ("Mac OS 15.3.2; arm64", "WarpTerminal"),
+    ("Mac OS 15.2; arm64", "vscode"),
+    ("Mac OS 14.7.4; arm64", "ghostty"),
+    ("Mac OS 15.5; arm64", "WezTerm"),
+    ("Mac OS 15.1.1; arm64", "iTerm.app"),
+    ("Mac OS 14.6.1; arm64", "Apple_Terminal"),
+    ("Mac OS 15.4; arm64", "tmux"),
+    ("Mac OS 15.3.1; arm64", "vscode"),
+    ("Mac OS 14.7.2; x86_64", "iTerm.app"),
+    ("Ubuntu 24.04; x86_64", "tmux"),
+];
+
+pub fn device_profile_for_email(email: &str) -> (&'static str, &'static str) {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"codex-switcher:email-device-profile:v1:");
+    hasher.update(email.trim().to_ascii_lowercase().as_bytes());
+    let digest = hasher.finalize();
+    let idx = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) as usize
+        % EMAIL_DEVICE_PROFILES.len();
+    EMAIL_DEVICE_PROFILES[idx]
+}
+
+pub fn codex_user_agent_for_email(email: &str) -> String {
+    let (os, term) = device_profile_for_email(email);
+    sanitize_header(format!(
+        "{}/{} ({}) {}",
+        CODEX_ORIGINATOR,
+        codex_version(),
+        os,
+        term
+    ))
+}
+
+pub fn codex_user_agent_for_account_id(account_id: &str) -> String {
+    if let Some(email) = crate::proxy_nodes::email_for_account_id(account_id) {
+        return codex_user_agent_for_email(&email);
+    }
+    codex_user_agent().to_string()
+}
+
+pub fn codex_user_agent_for_token(
+    access_token: &str,
+    fallback_account_id: Option<&str>,
+) -> String {
+    if let Some(aid) = fallback_account_id.filter(|s| !s.is_empty()) {
+        if let Some(email) = crate::proxy_nodes::email_for_account_id(aid) {
+            return codex_user_agent_for_email(&email);
+        }
+    }
+    if let Some(email) = crate::proxy_nodes::email_from_jwt(access_token) {
+        return codex_user_agent_for_email(&email);
+    }
+    codex_user_agent().to_string()
+}
+
 /// 本机安装的 codex 版本：环境变量 → npm manifest → `codex --version` → 常量。
 fn codex_version() -> String {
     static VER: OnceLock<String> = OnceLock::new();
