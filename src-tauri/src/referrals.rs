@@ -103,7 +103,9 @@ fn request(
     method: reqwest::Method,
     path: &str,
 ) -> reqwest::RequestBuilder {
-    let mut req = crate::usage::usage_client()
+    let client = crate::proxy_nodes::http_client_for_token(token, None)
+        .unwrap_or_else(|_| crate::usage::usage_client().clone());
+    let mut req = client
         .request(
             method,
             format!("https://chatgpt.com/backend-api/referrals/invite{path}"),

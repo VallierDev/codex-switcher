@@ -1812,11 +1812,12 @@ pub async fn list_reset_credits(
     access_token: &str,
     account_id: Option<&str>,
 ) -> Result<Vec<ResetCreditItem>, String> {
-    let client = usage_client();
+    let client = crate::proxy_nodes::http_client_for_token(access_token, None)?;
+    let ua = crate::codex_ua::codex_user_agent_for_token(access_token, None);
     let mut req = client
         .get("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits")
         .header("Authorization", format!("Bearer {}", access_token))
-        .header("User-Agent", crate::codex_ua::codex_user_agent())
+        .header("User-Agent", ua)
         .header("originator", crate::codex_ua::CODEX_ORIGINATOR)
         .header("Accept", "application/json")
         .timeout(Duration::from_secs(30));
@@ -2078,14 +2079,14 @@ pub async fn send_wakeup(
         "prompt_cache_key": session_id,
     });
 
-    let client = usage_client();
+    let client = crate::proxy_nodes::http_client_for_token(access_token, None)?;
+    let ua = crate::codex_ua::codex_user_agent_for_token(access_token, None);
     let mut req = client
         .post("https://chatgpt.com/backend-api/codex/responses")
         .header("Authorization", format!("Bearer {}", access_token))
         .header("OpenAI-Beta", "responses=experimental")
         .header("originator", crate::codex_ua::CODEX_ORIGINATOR)
-        .header("User-Agent", crate::codex_ua::codex_user_agent())
-        .header("session_id", &session_id)
+        .header("User-Agent", ua)
         .header("Accept", "text/event-stream")
         .header("Content-Type", "application/json")
         .timeout(Duration::from_secs(60))

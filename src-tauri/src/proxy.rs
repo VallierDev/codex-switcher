@@ -6052,12 +6052,20 @@ fn chatgpt_account_id_for_token(state: &ProxyState, token: &str) -> Option<Strin
 struct ClientIdentity {
     installation_id: Option<String>,
     os: Option<String>,
+    terminal: Option<String>,
     version: Option<String>,
+    fallback_ua: Option<String>,
 }
 
 fn client_identity(_state: &ProxyState) -> ClientIdentity {
     crate::client_identity::current()
-        .map(|i| ClientIdentity { installation_id: i.installation_id, os: i.os, version: i.version })
+        .map(|i| ClientIdentity {
+            installation_id: i.installation_id,
+            os: i.os,
+            terminal: None,
+            version: i.version,
+            fallback_ua: None,
+        })
         .unwrap_or_default()
 }
 
@@ -6090,11 +6098,15 @@ fn client_identity_for_account(state: &ProxyState, account_id: Option<&str>) -> 
         })
     });
     if let Some(email) = email_key {
-        if let Some(base_id) = identity.installation_id.as_deref() {
-            identity.installation_id = Some(derive_email_installation_id(base_id, &email));
-        }
-        let (os, _) = crate::codex_ua::device_profile_for_email(&email);
+        let base_id = identity
+            .installation_id
+            .as_deref()
+            .unwrap_or("codex-switcher-default");
+        identity.installation_id = Some(derive_email_installation_id(base_id, &email));
+        let (os, term) = crate::codex_ua::device_profile_for_email(&email);
         identity.os = Some(os.to_string());
+        identity.terminal = Some(term.to_string());
+        identity.fallback_ua = Some(crate::codex_ua::codex_user_agent_for_email(&email));
     }
     identity
 }
@@ -6134,19 +6146,60 @@ fn unify_client_identity_headers(headers: &mut reqwest::header::HeaderMap, ident
         }
     }
     let Some(original) = headers.get(USER_AGENT).and_then(|v| v.to_str().ok()).map(str::to_string) else {
+        if let Some(fallback) = identity.fallback_ua.as_deref() {
+            if let Ok(v) = HeaderValue::from_str(fallback) {
+                headers.insert(USER_AGENT, v);
+            }
+        }
         return;
     };
     let mut ua = original.clone();
-    if let Some(os) = identity.os.as_deref() {
-        ua = rewrite_user_agent_os(&ua, os).unwrap_or(ua);
-    }
-    if let Some(version) = identity.version.as_deref() {
-        ua = rewrite_user_agent_version(&ua, version).unwrap_or(ua);
+    // If caller sent a generic Python/Node/curl SDK User-Agent (no OS parens, e.g. 3090 image script),
+    // replace with this email's dedicated Codex CLI User-Agent so all accounts don't share one SDK UA.
+    if !ua.contains('(') {
+        if let Some(fallback) = identity.fallback_ua.as_deref() {
+            ua = fallback.to_string();
+        }
+    } else {
+        if let Some(os) = identity.os.as_deref() {
+            ua = rewrite_user_agent_os(&ua, os).unwrap_or(ua);
+        }
+        if let Some(term) = identity.terminal.as_deref() {
+            ua = rewrite_user_agent_terminal(&ua, term).unwrap_or(ua);
+        }
+        if let Some(version) = identity.version.as_deref() {
+            ua = rewrite_user_agent_version(&ua, version).unwrap_or(ua);
+        }
     }
     if ua != original {
         if let Ok(v) = HeaderValue::from_str(&ua) {
             headers.insert(USER_AGENT, v);
         }
+    }
+}
+
+/// Replace the terminal token right after the first `(...)` in a `codex_*` User-Agent.
+fn rewrite_user_agent_terminal(ua: &str, terminal: &str) -> Option<String> {
+    let (product, _) = ua.split_once('/')?;
+    if !product.starts_with("codex_") {
+        return None;
+    }
+    let open = ua.find('(')?;
+    let close = open + ua[open..].find(')')?;
+    let after = ua[close + 1..].trim_start();
+    if after.is_empty() {
+        return Some(format!("{} {}", &ua[..=close], terminal));
+    }
+    let mut parts = after.splitn(2, char::is_whitespace);
+    let current_term = parts.next()?;
+    let rest = parts.next().unwrap_or("");
+    if current_term == terminal {
+        return None;
+    }
+    if rest.is_empty() {
+        Some(format!("{} {}", &ua[..=close], terminal))
+    } else {
+        Some(format!("{} {} {}", &ua[..=close], terminal, rest))
     }
 }
 
@@ -8906,7 +8959,15 @@ async fn handle_websocket(
                 | "sec-websocket-key"
                 | "sec-websocket-version"
                 | "sec-websocket-extensions"
-        ) {
+                | "cookie"
+                | "session_id"
+                | "x-worker-id"
+                | "x-task-id"
+                | WORKER_ROUTE_HEADER
+                | WORKER_FOLLOW_CURRENT_HEADER
+                | "x-pi-agent-sdk"
+        ) || lower.starts_with("x-stainless-")
+        {
             continue;
         }
         upstream_req
@@ -8978,7 +9039,15 @@ async fn handle_websocket(
                             | "sec-websocket-key"
                             | "sec-websocket-version"
                             | "sec-websocket-extensions"
-                    ) {
+                            | "cookie"
+                            | "session_id"
+                            | "x-worker-id"
+                            | "x-task-id"
+                            | WORKER_ROUTE_HEADER
+                            | WORKER_FOLLOW_CURRENT_HEADER
+                            | "x-pi-agent-sdk"
+                    ) || lower.starts_with("x-stainless-")
+                    {
                         continue;
                     }
                     r.headers_mut().insert(name.clone(), value.clone());
@@ -12707,7 +12776,9 @@ mod tests {
         let identity = ClientIdentity {
             installation_id: Some("mini-id".into()),
             os: Some("Mac OS 15.7.4; arm64".into()),
+            terminal: None,
             version: None,
+            fallback_ua: Some("codex_cli_rs/0.160.0 (Mac OS 15.7.4; arm64) iTerm.app".into()),
         };
         let mut h = reqwest::header::HeaderMap::new();
         h.insert("x-codex-installation-id", "other-id".parse().unwrap());
@@ -13087,8 +13158,7 @@ mod tests {
         );
         let identity = ClientIdentity {
             installation_id: Some("new-email-id".to_string()),
-            os: None,
-            version: None,
+            ..ClientIdentity::default()
         };
         unify_client_identity_headers(&mut h, &identity);
         let parsed: serde_json::Value = serde_json::from_str(
