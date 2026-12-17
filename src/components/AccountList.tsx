@@ -284,7 +284,9 @@ function ImageQuotaItem({
             {(quota?.generated_24h != null || quota?.estimated_window_images != null) && (
                 <span className="image-generated-count">
                     {quota?.generated_24h != null ? `近24h 已记录 ${quota.generated_24h}张` : ''}
-                    {quota?.estimated_window_images != null ? `${quota?.generated_24h != null ? ' · ' : ''}每窗口约 ${quota.estimated_window_images} 张` : ''}
+                    {quota?.estimated_window_images != null
+                        ? `${quota?.generated_24h != null ? ' · ' : ''}${isShared5h ? `上5h出图 ${quota.estimated_window_images} 张` : `每窗口约 ${quota.estimated_window_images} 张`}`
+                        : ''}
                 </span>
             )}
         </div>

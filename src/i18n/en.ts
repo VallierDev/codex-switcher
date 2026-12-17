@@ -75,6 +75,7 @@ export const englishReplacements: readonly (readonly [string, string])[] = [
   ["图片额度", "Image quota"],
   ["24h 独立池", "24h dedicated"],
   ["5h 共用池", "5h shared"],
+  ["上5h出图", "Prev 5h:"],
   ["m 窗口", "m window"],
   ["24h 独立生图池（1440m）：生图不消耗 5H/周文本额度。", "24h dedicated image pool (1440m): image generation does not consume 5h/weekly text quota."],
   ["5h 共用池（300m）：生图会同时消耗 5H 与周文本限额。", "5h shared pool (300m): image generation also consumes 5h and weekly text quota."],

@@ -224,6 +224,44 @@ impl ImageLimits {
         (percent > 0.0).then(|| images as f64 / percent)
     }
 
+    /// Previous 5-hour window confirmed image count for a 5h shared-pool account.
+    /// Avoids mixing 24h dedicated-pool plan rates into 5h shared-pool estimates.
+    fn prev_5h_window_images(
+        &self,
+        id: &str,
+        reset_at: Option<i64>,
+        now: i64,
+        exhausted_cur: bool,
+    ) -> Option<usize> {
+        let events = self.successes.get(id)?;
+        const FIVE_HOURS: i64 = 5 * 3600;
+        let mut cur_end = reset_at.unwrap_or(now + FIVE_HOURS);
+        while cur_end <= now {
+            cur_end += FIVE_HOURS;
+        }
+        let cur_start = cur_end - FIVE_HOURS;
+        let prev_start = cur_start - FIVE_HOURS;
+        let prev_count: usize = events
+            .iter()
+            .filter(|(at, _)| *at >= prev_start && *at < cur_start)
+            .map(|(_, n)| *n)
+            .sum();
+        if prev_count > 0 {
+            return Some(prev_count);
+        }
+        if exhausted_cur {
+            let cur_count: usize = events
+                .iter()
+                .filter(|(at, _)| *at >= cur_start && *at <= cur_end)
+                .map(|(_, n)| *n)
+                .sum();
+            if cur_count > 0 {
+                return Some(cur_count);
+            }
+        }
+        None
+    }
+
     pub(super) fn snapshot(&self, now: i64) -> serde_json::Value {
         let mut accounts: BTreeMap<String, serde_json::Value> = self
             .accounts
@@ -255,16 +293,36 @@ impl ImageLimits {
             if let Some(window_minutes) = usage.window_minutes {
                 entry["usage_window_minutes"] = serde_json::json!(window_minutes);
             }
-            let plan = self
-                .samples
-                .get(id)
-                .and_then(|s| s.last())
-                .map(|s| s.plan.clone())
-                .unwrap_or_default();
-            if let Some(rate) = self.images_per_percent(&plan) {
-                entry["estimated_window_images"] = serde_json::json!((rate * 100.0).round() as i64);
-                entry["estimated_remaining_images"] =
-                    serde_json::json!((rate * (100.0 - used)).max(0.0).floor() as i64);
+            let eff_window = usage.window_minutes.or_else(|| {
+                self.accounts
+                    .get(id)
+                    .and_then(|q| q.limit_window_minutes)
+            });
+            let is_shared_5h = eff_window.is_some_and(|m| m > 0 && m <= 360);
+            if is_shared_5h {
+                let reset_hint = usage
+                    .reset_at
+                    .or_else(|| self.accounts.get(id).map(|q| q.resets_at));
+                let exhausted_cur =
+                    self.accounts.get(id).is_some_and(|q| q.resets_at > now) || used >= 95.0;
+                if let Some(prev_win) = self.prev_5h_window_images(id, reset_hint, now, exhausted_cur) {
+                    entry["estimated_window_images"] = serde_json::json!(prev_win as i64);
+                    entry["estimated_remaining_images"] = serde_json::json!(
+                        ((prev_win as f64) * (100.0 - used) / 100.0).max(0.0).floor() as i64
+                    );
+                }
+            } else {
+                let plan = self
+                    .samples
+                    .get(id)
+                    .and_then(|s| s.last())
+                    .map(|s| s.plan.clone())
+                    .unwrap_or_default();
+                if let Some(rate) = self.images_per_percent(&plan) {
+                    entry["estimated_window_images"] = serde_json::json!((rate * 100.0).round() as i64);
+                    entry["estimated_remaining_images"] =
+                        serde_json::json!((rate * (100.0 - used)).max(0.0).floor() as i64);
+                }
             }
         }
         serde_json::json!({
@@ -1282,5 +1340,54 @@ mod tests {
         }
         let ids = candidates(&store, None);
         assert_eq!(ids, vec![team_on.id]);
+    }
+
+    #[test]
+    fn shared_5h_pool_uses_previous_5h_success_count_not_plan_estimate() {
+        let mut limits = ImageLimits::default();
+        let now = 2_000_000;
+        let reset_at = now + 3 * 3600; // current 5h window: [now - 2h, now + 3h)
+        // Record a 24h dedicated team account with 200 images/window to ensure it doesn't leak into 5h shared.
+        limits.observe_usage(
+            "ded",
+            ImageUsage {
+                used_percent: 0.0,
+                reset_at: Some(now + 86400),
+                window_minutes: Some(1440),
+                observed_at: now - 100,
+            },
+            0,
+            "team",
+        );
+        limits.observe_usage(
+            "ded",
+            ImageUsage {
+                used_percent: 50.0,
+                reset_at: Some(now + 86400),
+                window_minutes: Some(1440),
+                observed_at: now - 10,
+            },
+            100,
+            "team",
+        );
+        // Record a 5h shared team account with 260 images in the previous 5h window [now - 7h, now - 2h).
+        limits.observe_usage(
+            "sh5",
+            ImageUsage {
+                used_percent: 25.0,
+                reset_at: Some(reset_at),
+                window_minutes: Some(300),
+                observed_at: now - 10,
+            },
+            0,
+            "team",
+        );
+        limits.record_success("sh5", 260, now - 4 * 3600);
+        limits.record_success("sh5", 10, now - 60);
+
+        let snap = limits.snapshot(now);
+        let sh5 = &snap["accounts"]["sh5"];
+        assert_eq!(sh5["estimated_window_images"], 260);
+        assert_eq!(sh5["estimated_remaining_images"], 195); // 260 * 75%
     }
 }
