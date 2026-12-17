@@ -172,6 +172,8 @@ interface ImageQuotaObservation {
     limit_window_minutes?: number;
     last_success_at?: number;
     generated_24h?: number;
+    generated_5h?: number;
+    generated_today?: number;
     used_percent?: number;
     usage_fresh?: boolean;
     usage_resets_at?: number;
@@ -281,12 +283,19 @@ function ImageQuotaItem({
                     <span className={`quota-percent ${limited ? 'red' : 'neutral'}`}>{status}</span>
                 )}
             </div>
-            {(quota?.generated_24h != null || quota?.estimated_window_images != null) && (
+            {(quota?.generated_5h != null || quota?.generated_today != null || quota?.generated_24h != null || quota?.estimated_window_images != null) && (
                 <span className="image-generated-count">
-                    {quota?.generated_24h != null ? `近24h 已记录 ${quota.generated_24h}张` : ''}
-                    {quota?.estimated_window_images != null
-                        ? `${quota?.generated_24h != null ? ' · ' : ''}${isShared5h ? `上5h出图 ${quota.estimated_window_images} 张` : `每窗口约 ${quota.estimated_window_images} 张`}`
-                        : ''}
+                    {[
+                        quota?.generated_5h != null
+                            ? (isShared5h ? `本5h ${quota.generated_5h}张` : `近5h ${quota.generated_5h}张`)
+                            : '',
+                        quota?.generated_today != null
+                            ? `今日 ${quota.generated_today}张`
+                            : (quota?.generated_24h != null ? `近24h 已记录 ${quota.generated_24h}张` : ''),
+                        quota?.estimated_window_images != null
+                            ? (isShared5h ? `上5h出图 ${quota.estimated_window_images} 张` : `每窗口约 ${quota.estimated_window_images} 张`)
+                            : '',
+                    ].filter(Boolean).join(' · ')}
                 </span>
             )}
         </div>

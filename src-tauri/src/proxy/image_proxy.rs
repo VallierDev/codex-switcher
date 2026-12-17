@@ -263,6 +263,14 @@ impl ImageLimits {
     }
 
     pub(super) fn snapshot(&self, now: i64) -> serde_json::Value {
+        use chrono::TimeZone as _;
+        let today_start = chrono::Local
+            .timestamp_opt(now, 0)
+            .single()
+            .and_then(|dt| dt.date_naive().and_hms_opt(0, 0, 0))
+            .and_then(|naive| chrono::Local.from_local_datetime(&naive).earliest())
+            .map(|dt| dt.timestamp())
+            .unwrap_or(now - 86400);
         let mut accounts: BTreeMap<String, serde_json::Value> = self
             .accounts
             .iter()
@@ -275,6 +283,40 @@ impl ImageLimits {
                 .or_insert_with(|| serde_json::json!({}));
             entry["generated_24h"] =
                 serde_json::json!(recent.iter().map(|(_, n)| *n).sum::<usize>());
+            let generated_today: usize = events
+                .iter()
+                .filter(|(at, _)| *at >= today_start)
+                .map(|(_, n)| *n)
+                .sum();
+            entry["generated_today"] = serde_json::json!(generated_today);
+            // Current 5h window count: align to the active 5h reset_at if known for a 5h pool,
+            // otherwise use the trailing 5 hours.
+            const FIVE_HOURS: i64 = 5 * 3600;
+            let eff_win = self
+                .usage
+                .get(id)
+                .and_then(|u| u.window_minutes)
+                .or_else(|| self.accounts.get(id).and_then(|q| q.limit_window_minutes));
+            let five_h_start = if eff_win.is_some_and(|m| m > 0 && m <= 360) {
+                let mut cur_end = self
+                    .usage
+                    .get(id)
+                    .and_then(|u| u.reset_at)
+                    .or_else(|| self.accounts.get(id).map(|q| q.resets_at))
+                    .unwrap_or(now + FIVE_HOURS);
+                while cur_end <= now {
+                    cur_end += FIVE_HOURS;
+                }
+                cur_end - FIVE_HOURS
+            } else {
+                now - FIVE_HOURS
+            };
+            let generated_5h: usize = events
+                .iter()
+                .filter(|(at, _)| *at >= five_h_start)
+                .map(|(_, n)| *n)
+                .sum();
+            entry["generated_5h"] = serde_json::json!(generated_5h);
             entry["last_success_at"] = serde_json::json!(events.last().map(|(at, _)| at));
         }
         for (id, usage) in &self.usage {
@@ -1389,5 +1431,7 @@ mod tests {
         let sh5 = &snap["accounts"]["sh5"];
         assert_eq!(sh5["estimated_window_images"], 260);
         assert_eq!(sh5["estimated_remaining_images"], 195); // 260 * 75%
+        assert_eq!(sh5["generated_5h"], 10);
+        assert!(sh5["generated_today"].as_u64().unwrap() >= 10);
     }
 }
