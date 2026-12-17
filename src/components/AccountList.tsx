@@ -187,15 +187,23 @@ function ImageQuotaItem({
     quota,
     fiveHourLeft,
     fiveHourResetAt,
+    weeklyLeft,
+    fallbackEnabled,
 }: {
     quota?: ImageQuotaObservation;
     fiveHourLeft?: number;
     fiveHourResetAt?: number;
+    weeklyLeft?: number;
+    fallbackEnabled?: boolean;
 }) {
     const windowMinutes = quota?.usage_window_minutes ?? quota?.limit_window_minutes;
     const isShared5h = typeof windowMinutes === 'number' && windowMinutes > 0 && windowMinutes <= 360;
     const useShared5h = isShared5h && typeof fiveHourLeft === 'number';
     const limited = !!quota?.resets_at && quota.resets_at > Date.now() / 1000;
+    const usingTextFallback = limited
+        && !!fallbackEnabled
+        && (typeof fiveHourLeft !== 'number' || fiveHourLeft > 2)
+        && (typeof weeklyLeft !== 'number' || weeklyLeft > 2);
     const resetTarget = limited
         ? quota?.resets_at
         : useShared5h
@@ -215,7 +223,15 @@ function ImageQuotaItem({
     const estimate = useShared5h && typeof quota?.estimated_window_images === 'number' && remaining !== undefined
         ? Math.max(0, Math.floor((quota.estimated_window_images * remaining) / 100))
         : quota?.estimated_remaining_images;
-    const status = limited ? '受限' : recovered && !known ? '待验证' : quota?.last_success_at ? '最近成功' : '未知';
+    const status = usingTextFallback
+        ? '走文本兜底'
+        : limited
+            ? '受限'
+            : recovered && !known
+                ? '待验证'
+                : quota?.last_success_at
+                    ? '最近成功'
+                    : '未知';
     const observed = quota?.usage_observed_at ? new Date(quota.usage_observed_at * 1000).toLocaleTimeString() : null;
     const poolBadge = typeof windowMinutes === 'number' && windowMinutes > 0
         ? windowMinutes >= 1200
@@ -249,7 +265,9 @@ function ImageQuotaItem({
                 }
         : null;
     const title = [
-        poolBadge ? poolBadge.tip : '图片额度独立于常规额度，按 24 小时窗口计算。',
+        usingTextFallback
+            ? '图片独立池已受限，当前自动改走 /responses 常规文本额度兜底；倒计时归零后立即切回 24h 独立池。'
+            : (poolBadge ? poolBadge.tip : '图片额度独立于常规额度，按 24 小时窗口计算。'),
         '百分比来自最近一次生图的上游响应，可能滞后。',
         '张数按本机记录的出图数与百分比涨幅反算，与质量和尺寸有关，仅供参考。',
         observed ? `最近观测：${observed}` : '',
@@ -280,7 +298,10 @@ function ImageQuotaItem({
                         {typeof estimate === 'number' ? `约 ${estimate} 张 · ` : '估算中 · '}{Math.round(remaining ?? 0)}%
                     </span>
                 ) : (
-                    <span className={`quota-percent ${limited ? 'red' : 'neutral'}`}>{status}</span>
+                    <span
+                        className={`quota-percent ${usingTextFallback ? '' : limited ? 'red' : 'neutral'}`}
+                        style={usingTextFallback ? { color: '#93c5fd', fontWeight: 600 } : undefined}
+                    >{status}</span>
                 )}
             </div>
             {(quota?.generated_5h != null || quota?.generated_today != null || quota?.generated_24h != null || quota?.estimated_window_images != null) && (
@@ -1517,6 +1538,8 @@ export function AccountList({
                                                         quota={imageQuotas[acc.id]}
                                                         fiveHourLeft={usage.five_hour_left}
                                                         fiveHourResetAt={usage.five_hour_reset_at ?? undefined}
+                                                        weeklyLeft={usage.weekly_left}
+                                                        fallbackEnabled={settings.image_responses_fallback_enabled ?? false}
                                                     />
                                                 </>
                                             )}

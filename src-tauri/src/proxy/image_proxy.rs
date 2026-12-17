@@ -1317,13 +1317,13 @@ fn build_responses_image_payload(req: &ParsedImageRequest) -> serde_json::Value 
     }
     serde_json::json!({
         "model": "gpt-6.2-sol",
-        "instructions": "Use the image_generation tool to fulfill the user's image request faithfully. Always produce the image via the tool.",
+        "instructions": "You are an image generation assistant. Always call the image_generation tool to fulfill the user's image request faithfully. Never reply with text only.",
         "input": [{
             "role": "user",
             "content": content,
         }],
         "tools": [serde_json::Value::Object(tool)],
-        "tool_choice": {"type": "image_generation"},
+        "tool_choice": "auto",
         "stream": true,
         "store": false,
     })

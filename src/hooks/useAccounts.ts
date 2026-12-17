@@ -59,6 +59,7 @@ export interface AppSettings {
     remote_mode?: string;
     relay_auto_switch_out?: boolean;
     relay_auto_switch_in?: boolean;
+    image_responses_fallback_enabled?: boolean;
     client_direct_upstream?: boolean;
     current_antigravity_account_id?: string | null;
     current_relay_accounts?: Record<string,string>;

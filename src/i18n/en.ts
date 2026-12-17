@@ -75,6 +75,8 @@ export const englishReplacements: readonly (readonly [string, string])[] = [
   ["图片额度", "Image quota"],
   ["24h 独立池", "24h dedicated"],
   ["5h 共用池", "5h shared"],
+  ["走文本兜底", "Text fallback"],
+  ["图片独立池已受限，当前自动改走 /responses 常规文本额度兜底；倒计时归零后立即切回 24h 独立池。", "Dedicated image pool is limited; automatically falling back to /responses text quota until reset, then immediately switching back to the 24h pool."],
   ["本5h", "This 5h:"],
   ["近5h", "Last 5h:"],
   ["今日", "Today:"],
