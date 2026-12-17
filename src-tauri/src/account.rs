@@ -550,6 +550,16 @@ pub struct Account {
     /// 账号绑定的独立出口代理节点名（按节点名绑定，同邮箱下的多个号共用同一个节点；`None` 走默认 Clash Verge ChatGPT 节点）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_node: Option<String>,
+    /// 连续通过独立出口节点连接失败的次数（SOCKS5/TCP/TLS 握手失败或节点不在 nodes.json）；
+    /// 任一次通过该节点收到上游响应，或切换/清除 `proxy_node` 时自动清零。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub proxy_error_streak: u32,
+    /// 最近一次独立出口节点连接失败的时间戳（Unix 秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_proxy_error_at: Option<i64>,
+    /// 最近一次独立出口节点连接失败的简短原因（供 UI tooltip 展示）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_proxy_error: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -1581,6 +1591,9 @@ impl AccountStore {
             last_empty_response_at: None,
             routing_override: None,
             proxy_node: initial_proxy_node,
+            proxy_error_streak: 0,
+            last_proxy_error_at: None,
+            last_proxy_error: None,
         };
 
         self.accounts.insert(id.clone(), account.clone());
@@ -1658,6 +1671,9 @@ impl AccountStore {
             last_empty_response_at: None,
             routing_override: None,
             proxy_node: None,
+            proxy_error_streak: 0,
+            last_proxy_error_at: None,
+            last_proxy_error: None,
         };
 
         self.accounts.insert(id.clone(), account.clone());
@@ -1717,6 +1733,9 @@ impl AccountStore {
             last_empty_response_at: None,
             routing_override: None,
             proxy_node: None,
+            proxy_error_streak: 0,
+            last_proxy_error_at: None,
+            last_proxy_error: None,
         };
 
         self.accounts.insert(id, account.clone());
@@ -1757,6 +1776,9 @@ impl AccountStore {
                     .is_some_and(|key| crate::proxy_nodes::normalize_email_key(&acc.name).as_deref() == Some(key));
             if same_target {
                 acc.proxy_node = normalized_node.clone();
+                acc.proxy_error_streak = 0;
+                acc.last_proxy_error_at = None;
+                acc.last_proxy_error = None;
                 updated_ids.push(aid.clone());
             }
         }

@@ -140,6 +140,9 @@ export interface Account {
     last_empty_response_at?: number | null;
     routing_override?: string | null;
     proxy_node?: string | null;
+    proxy_error_streak?: number;
+    last_proxy_error_at?: number | null;
+    last_proxy_error?: string | null;
 }
 
 /** 解析有效 kind：与 Rust 端 `Account::effective_kind()` 行为一致

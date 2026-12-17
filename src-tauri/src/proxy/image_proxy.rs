@@ -56,9 +56,12 @@ pub(super) struct ImageLimits {
     last_dispatched: BTreeMap<String, u64>,
     #[serde(skip)]
     proxy_cooldowns: BTreeMap<String, i64>,
+    #[serde(skip)]
+    recent_failures: BTreeMap<String, u32>,
 }
 
 const PROXY_CONNECT_COOLDOWN_SECS: i64 = 300;
+const FORBIDDEN_COOLDOWN_SECS: i64 = 1800;
 
 /// True when the transport error occurred during SOCKS5/TCP/TLS connect before
 /// OpenAI could possibly have accepted the image generation job.
@@ -150,6 +153,12 @@ impl ImageLimits {
         if until > *entry {
             *entry = until;
         }
+        self.record_failure(id);
+    }
+
+    fn record_failure(&mut self, id: &str) {
+        let entry = self.recent_failures.entry(id.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
     }
 
     fn record(&mut self, id: &str, body: &[u8], headers: &reqwest::header::HeaderMap, now: i64) {
@@ -243,6 +252,9 @@ impl ImageLimits {
             if let Some(reset) = usage.reset_at.filter(|_| fresh) {
                 entry["usage_resets_at"] = serde_json::json!(reset);
             }
+            if let Some(window_minutes) = usage.window_minutes {
+                entry["usage_window_minutes"] = serde_json::json!(window_minutes);
+            }
             let plan = self
                 .samples
                 .get(id)
@@ -263,6 +275,7 @@ impl ImageLimits {
 
     fn record_success(&mut self, id: &str, count: usize, now: i64) {
         self.proxy_cooldowns.remove(id);
+        self.recent_failures.remove(id);
         if count == 0 {
             return;
         }
@@ -293,14 +306,16 @@ impl ImageLimits {
     }
 
     /// Lower key = preferred for the next image request:
-    /// 1) lower fresh 24h used_percent (tenths of a percent)
-    /// 2) fewer confirmed images in the last 24h (handles lagging headers)
-    /// 3) least recently dispatched (spreads concurrent bursts round-robin)
-    fn balance_key(&self, id: &str, now: i64) -> (u32, usize, u64) {
+    /// 1) fewer consecutive recent failures (broken/403/timeout accounts never starve healthy ones)
+    /// 2) lower fresh 24h used_percent (tenths of a percent)
+    /// 3) fewer confirmed images in the last 24h (handles lagging headers)
+    /// 4) least recently dispatched (spreads concurrent bursts round-robin)
+    fn balance_key(&self, id: &str, now: i64) -> (u32, u32, usize, u64) {
+        let failures = self.recent_failures.get(id).copied().unwrap_or(0);
         let used_tenths = (self.fresh_used_percent(id, now).clamp(0.0, 100.0) * 10.0).round() as u32;
         let generated = self.generated_24h(id, now);
         let last_seq = self.last_dispatched.get(id).copied().unwrap_or(0);
-        (used_tenths, generated, last_seq)
+        (failures, used_tenths, generated, last_seq)
     }
 
     fn mark_dispatched(&mut self, id: &str) {
@@ -537,12 +552,11 @@ fn candidates(store: &AccountStore, hard: Option<&str>) -> Vec<String> {
                     .as_ref()
                     .and_then(|q| q.desktop_gate.as_ref())
                     .is_some_and(crate::usage::DesktopUsageGate::workspace_blocked)
-                && (store.current.as_deref() == Some(a.id.as_str())
-                    || store.settings.allow_auto_switch_to_free
-                    || !a
-                        .cached_quota
-                        .as_ref()
-                        .is_some_and(|q| matches!(q.plan_type.as_str(), "free" | "unknown")))
+                // ChatGPT Free accounts cannot call /codex/images/* (upstream returns 403).
+                && !a
+                    .cached_quota
+                    .as_ref()
+                    .is_some_and(|q| q.plan_type.eq_ignore_ascii_case("free"))
         })
         .collect();
     // Image quota is an independent pool from text/Codex.app quota, so session
@@ -818,6 +832,23 @@ pub(super) async fn handle(
         if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
             if response.status() == reqwest::StatusCode::UNAUTHORIZED && hard.is_none() {
                 attempt.finish("http_error", Some(401), 0, None, None);
+                let now = Utc::now().timestamp();
+                if let Ok(mut limits) = state.image_limits.lock() {
+                    limits.record_proxy_cooldown(&id, now, PROXY_CONNECT_COOLDOWN_SECS);
+                }
+                last_auth_error = Some(build_stream_response(response, None, None, None));
+                continue;
+            }
+            if response.status() == reqwest::StatusCode::FORBIDDEN && hard.is_none() {
+                attempt.finish("http_error", Some(403), 0, None, None);
+                let now = Utc::now().timestamp();
+                if let Ok(mut limits) = state.image_limits.lock() {
+                    limits.record_proxy_cooldown(&id, now, FORBIDDEN_COOLDOWN_SECS);
+                }
+                eprintln!(
+                    "[ImageQuota] account={} 返回 403 Forbidden，冷却 {}s 并切下一个健康号",
+                    id, FORBIDDEN_COOLDOWN_SECS
+                );
                 last_auth_error = Some(build_stream_response(response, None, None, None));
                 continue;
             }
@@ -1217,7 +1248,39 @@ mod tests {
             select_balanced(&limits, &ids, &HashSet::new(), now).as_deref(),
             Some("good")
         );
-        // After cooldown expires, account becomes eligible again.
+        // After cooldown expires, failed account still ranks behind healthy ones until it recovers.
         assert_eq!(limits.blocked_until("bad", now + 301), None);
+        limits.record_success("good", 50, now);
+        assert_eq!(
+            select_balanced(&limits, &ids, &HashSet::new(), now + 301).as_deref(),
+            Some("good")
+        );
+        // Once bad succeeds, its failure penalty clears.
+        limits.record_success("bad", 1, now + 302);
+        assert_eq!(
+            select_balanced(&limits, &ids, &HashSet::new(), now + 303).as_deref(),
+            Some("bad")
+        );
+    }
+
+    #[test]
+    fn candidates_exclude_free_accounts_from_image_rotation() {
+        let mut store = AccountStore::default();
+        store.settings.allow_auto_switch_to_free = true;
+        let auth = serde_json::json!({"tokens": {"access_token": "eyJ.test"}});
+        let free_on = store.add_account("free-on@example.com".into(), auth.clone(), None);
+        let team_on = store.add_account("team-on@example.com".into(), auth, None);
+        store.current = Some(free_on.id.clone());
+        for (id, plan) in [(&free_on.id, "free"), (&team_on.id, "team")] {
+            let acc = store.accounts.get_mut(id).unwrap();
+            acc.image_auto_switch_enabled = true;
+            acc.cached_quota = Some(serde_json::from_value(serde_json::json!({
+                "five_hour_left": 100.0, "five_hour_reset": "later", "five_hour_reset_at": Utc::now().timestamp() + 9999,
+                "weekly_left": 100.0, "weekly_reset": "later", "weekly_reset_at": Utc::now().timestamp() + 99999,
+                "plan_type": plan, "updated_at": Utc::now()
+            })).unwrap());
+        }
+        let ids = candidates(&store, None);
+        assert_eq!(ids, vec![team_on.id]);
     }
 }

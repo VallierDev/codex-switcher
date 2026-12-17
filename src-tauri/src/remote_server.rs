@@ -488,6 +488,9 @@ fn handle_list_quota(state: &ApiState) -> Response<ResponseBody> {
                 "last_empty_response_at": a.last_empty_response_at,
                 "routing_override": a.routing_override,
                 "proxy_node": a.proxy_node,
+                "proxy_error_streak": a.proxy_error_streak,
+                "last_proxy_error_at": a.last_proxy_error_at,
+                "last_proxy_error": a.last_proxy_error,
             })
         })
         .collect();
@@ -1003,6 +1006,14 @@ async fn handle_upsert(state: &ApiState, req: Request<Incoming>) -> Response<Res
                 }
                 if to_write.proxy_node.is_none() {
                     to_write.proxy_node = old.proxy_node.clone();
+                }
+                if to_write.proxy_error_streak == 0
+                    && old.proxy_error_streak > 0
+                    && to_write.proxy_node == old.proxy_node
+                {
+                    to_write.proxy_error_streak = old.proxy_error_streak;
+                    to_write.last_proxy_error_at = old.last_proxy_error_at;
+                    to_write.last_proxy_error = old.last_proxy_error.clone();
                 }
                 // identity merge 代表旧账号换 id/重新导入；新客户端没有显式配置时，
                 // 保留 Server 上已经启用的开关。普通同-id update 接受客户端开关，

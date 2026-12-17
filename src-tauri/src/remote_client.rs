@@ -356,6 +356,12 @@ pub struct RemoteQuotaEntry {
     #[serde(default)]
     pub proxy_node: Option<String>,
     #[serde(default)]
+    pub proxy_error_streak: u32,
+    #[serde(default)]
+    pub last_proxy_error_at: Option<i64>,
+    #[serde(default)]
+    pub last_proxy_error: Option<String>,
+    #[serde(default)]
     pub antigravity_model_quotas: Option<Value>,
     #[serde(default)]
     pub window_priming: Option<crate::account::WindowPrimingState>,

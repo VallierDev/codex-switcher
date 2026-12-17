@@ -2753,6 +2753,18 @@ fn apply_remote_routing_entries(
                 acc.proxy_node = e.proxy_node.clone();
                 dirty = true;
             }
+            if acc.proxy_error_streak != e.proxy_error_streak {
+                acc.proxy_error_streak = e.proxy_error_streak;
+                dirty = true;
+            }
+            if acc.last_proxy_error_at != e.last_proxy_error_at {
+                acc.last_proxy_error_at = e.last_proxy_error_at;
+                dirty = true;
+            }
+            if acc.last_proxy_error != e.last_proxy_error {
+                acc.last_proxy_error = e.last_proxy_error.clone();
+                dirty = true;
+            }
             if acc.is_banned != e.is_banned {
                 acc.is_banned = e.is_banned;
                 dirty = true;
@@ -3006,6 +3018,9 @@ pub fn start_quota_refresh(
                                                         acc.routing_override = e.routing_override.clone();
                                                     }
                                                     acc.proxy_node = e.proxy_node.clone();
+                                                    acc.proxy_error_streak = e.proxy_error_streak;
+                                                    acc.last_proxy_error_at = e.last_proxy_error_at;
+                                                    acc.last_proxy_error = e.last_proxy_error.clone();
                                                     acc.is_banned = e.is_banned;
                                                     acc.is_token_invalid = e.is_token_invalid;
                                                     acc.is_logged_out = e.is_logged_out;
@@ -7307,6 +7322,9 @@ mod tests {
             last_empty_response_at: None,
             routing_override: None,
             proxy_node: None,
+            proxy_error_streak: 0,
+            last_proxy_error_at: None,
+            last_proxy_error: None,
         }
     }
 
@@ -7788,6 +7806,9 @@ mod tests {
             last_empty_response_at: None,
             routing_override: None,
             proxy_node: Some("CR-韩国-A".into()),
+            proxy_error_streak: 2,
+            last_proxy_error_at: Some(1_797_474_200),
+            last_proxy_error: Some("TLS handshake EOF".into()),
             antigravity_model_quotas: None,
             window_priming: None,
             is_banned: false,
@@ -7798,6 +7819,9 @@ mod tests {
         assert_eq!(apply_remote_routing_entries(&mut store, &[entry.clone()]), 1);
         let worker = &store.accounts["worker"];
         assert_eq!(worker.proxy_node.as_deref(), Some("CR-韩国-A"));
+        assert_eq!(worker.proxy_error_streak, 2);
+        assert_eq!(worker.last_proxy_error_at, Some(1_797_474_200));
+        assert_eq!(worker.last_proxy_error.as_deref(), Some("TLS handshake EOF"));
         assert!(!worker.text_auto_switch_enabled);
         assert!(worker.image_auto_switch_enabled);
         assert_eq!(worker.empty_response_streak, 0);

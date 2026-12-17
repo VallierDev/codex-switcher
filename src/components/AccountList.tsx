@@ -176,22 +176,78 @@ interface ImageQuotaObservation {
     usage_fresh?: boolean;
     usage_resets_at?: number;
     usage_observed_at?: number;
+    usage_window_minutes?: number;
     estimated_remaining_images?: number;
     estimated_window_images?: number;
 }
 
-function ImageQuotaItem({ quota }: { quota?: ImageQuotaObservation }) {
+function ImageQuotaItem({
+    quota,
+    fiveHourLeft,
+    fiveHourResetAt,
+}: {
+    quota?: ImageQuotaObservation;
+    fiveHourLeft?: number;
+    fiveHourResetAt?: number;
+}) {
+    const windowMinutes = quota?.usage_window_minutes ?? quota?.limit_window_minutes;
+    const isShared5h = typeof windowMinutes === 'number' && windowMinutes > 0 && windowMinutes <= 360;
+    const useShared5h = isShared5h && typeof fiveHourLeft === 'number';
     const limited = !!quota?.resets_at && quota.resets_at > Date.now() / 1000;
-    const countdown = useShortCountdown(limited ? quota?.resets_at : quota?.usage_resets_at);
+    const resetTarget = limited
+        ? quota?.resets_at
+        : useShared5h
+            ? (fiveHourResetAt ?? quota?.usage_resets_at)
+            : quota?.usage_resets_at;
+    const countdown = useShortCountdown(resetTarget);
     const recovered = !!quota?.resets_at && !limited;
-    const known = !limited && typeof quota?.used_percent === 'number';
-    const remaining = limited ? 0 : known ? Math.max(0, Math.min(100, 100 - (quota?.used_percent ?? 0))) : undefined;
+    const known = !limited && (useShared5h || typeof quota?.used_percent === 'number');
+    const remaining = limited
+        ? 0
+        : useShared5h
+            ? Math.max(0, Math.min(100, fiveHourLeft!))
+            : typeof quota?.used_percent === 'number'
+                ? Math.max(0, Math.min(100, 100 - quota.used_percent))
+                : undefined;
     const color = remaining === undefined ? 'neutral' : remaining > 50 ? 'green' : remaining > 20 ? 'orange' : 'red';
-    const estimate = quota?.estimated_remaining_images;
+    const estimate = useShared5h && typeof quota?.estimated_window_images === 'number' && remaining !== undefined
+        ? Math.max(0, Math.floor((quota.estimated_window_images * remaining) / 100))
+        : quota?.estimated_remaining_images;
     const status = limited ? '受限' : recovered && !known ? '待验证' : quota?.last_success_at ? '最近成功' : '未知';
     const observed = quota?.usage_observed_at ? new Date(quota.usage_observed_at * 1000).toLocaleTimeString() : null;
+    const poolBadge = typeof windowMinutes === 'number' && windowMinutes > 0
+        ? windowMinutes >= 1200
+            ? {
+                label: '24h 独立池',
+                style: {
+                    background: 'rgba(16, 185, 129, 0.18)',
+                    color: '#6ee7b7',
+                    border: '1px solid rgba(16, 185, 129, 0.45)',
+                },
+                tip: '24h 独立生图池（1440m）：生图不消耗 5H/周文本额度。',
+            }
+            : windowMinutes <= 360
+                ? {
+                    label: '5h 共用池',
+                    style: {
+                        background: 'rgba(245, 158, 11, 0.18)',
+                        color: '#fcd34d',
+                        border: '1px solid rgba(245, 158, 11, 0.45)',
+                    },
+                    tip: '5h 共用池（300m）：生图会同时消耗 5H 与周文本限额。',
+                }
+                : {
+                    label: `${windowMinutes}m 窗口`,
+                    style: {
+                        background: 'rgba(148, 163, 184, 0.18)',
+                        color: '#cbd5e1',
+                        border: '1px solid rgba(148, 163, 184, 0.4)',
+                    },
+                    tip: `生图限额窗口：${windowMinutes} 分钟。`,
+                }
+        : null;
     const title = [
-        '图片额度独立于常规额度，按 24 小时窗口计算。',
+        poolBadge ? poolBadge.tip : '图片额度独立于常规额度，按 24 小时窗口计算。',
         '百分比来自最近一次生图的上游响应，可能滞后。',
         '张数按本机记录的出图数与百分比涨幅反算，与质量和尺寸有关，仅供参考。',
         observed ? `最近观测：${observed}` : '',
@@ -200,8 +256,23 @@ function ImageQuotaItem({ quota }: { quota?: ImageQuotaObservation }) {
         <div className={`quota-mini-card image-quota ${limited ? 'limited' : ''}`} title={title}>
             {remaining !== undefined && <div className={`quota-mini-bg ${color}`} style={{ width: `${remaining}%` }} />}
             <div className="quota-mini-content">
-                <span className="quota-label">图片额度</span>
-                <span className="quota-time">{limited || (known && quota?.usage_fresh) ? countdown : known ? '' : '剩余未知'}</span>
+                <span className="quota-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <span>图片额度</span>
+                    {poolBadge && (
+                        <span
+                            style={{
+                                ...poolBadge.style,
+                                fontSize: '10px',
+                                lineHeight: '14px',
+                                padding: '0 5px',
+                                borderRadius: '4px',
+                                fontWeight: 600,
+                                whiteSpace: 'nowrap',
+                            }}
+                        >{poolBadge.label}</span>
+                    )}
+                </span>
+                <span className="quota-time">{limited || (known && (useShared5h || quota?.usage_fresh)) ? countdown : known ? '' : '剩余未知'}</span>
                 {known ? (
                     <span className={`quota-percent ${color}`}>
                         {typeof estimate === 'number' ? `约 ${estimate} 张 · ` : '估算中 · '}{Math.round(remaining ?? 0)}%
@@ -1262,6 +1333,26 @@ export function AccountList({
                                                 >{streak > 1 ? `🚫 疑似风控（空响应 ×${streak}）` : '🚫 疑似风控（空响应）'}</span>
                                             );
                                         })()}
+                                        {kind === 'chatgpt_oauth' && (acc.proxy_error_streak ?? 0) >= 1 && (() => {
+                                            const streak = acc.proxy_error_streak ?? 0;
+                                            const at = acc.last_proxy_error_at
+                                                ? new Date(acc.last_proxy_error_at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                                                : '';
+                                            const isHighRisk = streak >= 2;
+                                            return (
+                                                <span
+                                                    className="badge"
+                                                    style={{
+                                                        background: isHighRisk ? 'rgba(239, 68, 68, 0.22)' : 'rgba(245, 158, 11, 0.22)',
+                                                        color: isHighRisk ? '#fca5a5' : '#fcd34d',
+                                                        border: isHighRisk ? '1px solid rgba(239, 68, 68, 0.55)' : '1px solid rgba(245, 158, 11, 0.55)',
+                                                        fontWeight: 600,
+                                                        textTransform: 'none',
+                                                    }}
+                                                    title={`出口节点${acc.proxy_node ? ` ${acc.proxy_node}` : ''} 连续 ${streak} 次连接失败${at ? `，最近于 ${at}` : ''}${acc.last_proxy_error ? `：${acc.last_proxy_error}` : ''}；更换节点或请求恢复后自动清除`}
+                                                >{streak > 1 ? `🔌 节点不通（×${streak}）` : '🔌 节点不通'}</span>
+                                            );
+                                        })()}
                                         {kind === 'chatgpt_oauth' && acc.routing_override && (
                                             <span
                                                 className="badge"
@@ -1409,7 +1500,14 @@ export function AccountList({
                                                 />
                                             )}
                                             {kind === 'chatgpt_oauth' && (
-                                                <><CreditsQuotaItem balance={usage.credits_balance} /><ImageQuotaItem quota={imageQuotas[acc.id]} /></>
+                                                <>
+                                                    <CreditsQuotaItem balance={usage.credits_balance} />
+                                                    <ImageQuotaItem
+                                                        quota={imageQuotas[acc.id]}
+                                                        fiveHourLeft={usage.five_hour_left}
+                                                        fiveHourResetAt={usage.five_hour_reset_at ?? undefined}
+                                                    />
+                                                </>
                                             )}
                                         </div>
                                     ) : kind === 'chatgpt_oauth' ? (

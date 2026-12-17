@@ -2059,18 +2059,36 @@ async fn handle_models_with_antigravity(
     let client = if is_chatgpt {
         match chatgpt_http_client_for_account(&state, current_account_id.as_deref()) {
             Ok(c) => c,
-            Err(error) => return error_response(StatusCode::BAD_GATEWAY, &error),
+            Err(error) => {
+                if let Some(aid) = current_account_id.as_deref() {
+                    record_proxy_node_failure(&state.store, Some(&state.app_handle), aid, &error);
+                }
+                return error_response(StatusCode::BAD_GATEWAY, &error);
+            }
         }
     } else {
         state.client.clone()
     };
     let response = match client.get(url).headers(headers).send().await {
-        Ok(response) => response,
+        Ok(response) => {
+            if is_chatgpt {
+                if let Some(aid) = current_account_id.as_deref() {
+                    clear_proxy_node_failure(&state.store, Some(&state.app_handle), aid);
+                }
+            }
+            response
+        }
         Err(error) => {
+            let err_str = error.to_string();
+            if is_chatgpt && (error.is_connect() || error.is_timeout() || is_proxy_connect_error(&err_str)) {
+                if let Some(aid) = current_account_id.as_deref() {
+                    record_proxy_node_failure(&state.store, Some(&state.app_handle), aid, &err_str);
+                }
+            }
             return error_response(
                 StatusCode::BAD_GATEWAY,
                 &format!("models upstream failed: {error}"),
-            )
+            );
         }
     };
     let status = response.status();
@@ -6754,7 +6772,15 @@ async fn forward_with_client(
         }
     }
     let effective_client = if token.starts_with("eyJ") {
-        chatgpt_http_client_for_account(state, resolved_account_id.as_deref())?
+        match chatgpt_http_client_for_account(state, resolved_account_id.as_deref()) {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(aid) = resolved_account_id.as_deref() {
+                    record_proxy_node_failure(&state.store, Some(&state.app_handle), aid, &err);
+                }
+                return Err(err);
+            }
+        }
     } else {
         client.clone()
     };
@@ -6772,11 +6798,24 @@ async fn forward_with_client(
         .await;
     match result {
         Ok(response) => {
+            if token.starts_with("eyJ") {
+                if let Some(aid) = resolved_account_id.as_deref() {
+                    clear_proxy_node_failure(&state.store, Some(&state.app_handle), aid);
+                }
+            }
             println!("[ProxyTransport] id={} phase=headers route={} elapsed_ms={} status={} version={:?}", request_id, route, started.elapsed().as_millis(), response.status().as_u16(), response.version());
             Ok(response)
         }
         Err(error) => {
-            let message = format!("转发请求失败: {}", error);
+            let err_str = error.to_string();
+            let message = format!("转发请求失败: {}", err_str);
+            if token.starts_with("eyJ")
+                && (error.is_connect() || error.is_timeout() || is_proxy_connect_error(&err_str))
+            {
+                if let Some(aid) = resolved_account_id.as_deref() {
+                    record_proxy_node_failure(&state.store, Some(&state.app_handle), aid, &err_str);
+                }
+            }
             eprintln!("[ProxyTransport] id={} phase=send_error route={} elapsed_ms={} connect={} timeout={} detail={:?}", request_id, route, started.elapsed().as_millis(), error.is_connect(), error.is_timeout(), error.without_url());
             Err(message)
         }
@@ -7339,10 +7378,14 @@ async fn connect_ws_for_account(
             .map_err(|e| e.to_string());
     };
     let Some(proxy_port) = crate::proxy_nodes::proxy_port_for(&node_name) else {
-        return Err(format!(
+        let err = format!(
             "账号绑定的出口节点 {} 不在本地节点表 nodes.json 中（fail-closed，禁止回退默认 IP）",
             node_name
-        ));
+        );
+        if let Some(aid) = account_id {
+            record_proxy_node_failure(&state.store, Some(&state.app_handle), aid, &err);
+        }
+        return Err(err);
     };
     let uri = req.uri();
     let host = uri
@@ -7356,10 +7399,126 @@ async fn connect_ws_for_account(
             443
         }
     });
-    let tcp = crate::proxy_nodes::connect_via_socks5(proxy_port, &host, port).await?;
-    tokio_tungstenite::client_async_tls_with_config(req, tcp, None, None)
-        .await
-        .map_err(|e| format!("proxy node {node_name} (127.0.0.1:{proxy_port}) ws handshake failed: {e}"))
+    let tcp = match crate::proxy_nodes::connect_via_socks5(proxy_port, &host, port).await {
+        Ok(tcp) => tcp,
+        Err(err) => {
+            if let Some(aid) = account_id {
+                record_proxy_node_failure(&state.store, Some(&state.app_handle), aid, &err);
+            }
+            return Err(err);
+        }
+    };
+    match tokio_tungstenite::client_async_tls_with_config(req, tcp, None, None).await {
+        Ok(ws) => {
+            if let Some(aid) = account_id {
+                clear_proxy_node_failure(&state.store, Some(&state.app_handle), aid);
+            }
+            Ok(ws)
+        }
+        Err(e) => {
+            let err = format!(
+                "proxy node {node_name} (127.0.0.1:{proxy_port}) ws handshake failed: {e}"
+            );
+            if let Some(aid) = account_id {
+                record_proxy_node_failure(&state.store, Some(&state.app_handle), aid, &err);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn is_proxy_connect_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("tls handshake eof")
+        || lower.contains("error trying to connect")
+        || lower.contains("tcp connect error")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("socks5")
+        || lower.contains("fail-closed")
+        || lower.contains("proxy node")
+        || lower.contains("ssl_error_syscall")
+        || lower.contains("unexpected eof")
+}
+
+fn short_proxy_error_reason(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("转发请求失败:")
+        .unwrap_or(raw.trim())
+        .trim();
+    const MAX_CHARS: usize = 160;
+    if trimmed.chars().count() <= MAX_CHARS {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(MAX_CHARS).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn record_proxy_node_failure(
+    store: &Arc<Mutex<AccountStore>>,
+    app_handle: Option<&tauri::AppHandle>,
+    account_id: &str,
+    reason: &str,
+) {
+    if account_id.is_empty() {
+        return;
+    }
+    let short_reason = short_proxy_error_reason(reason);
+    let mut changed = false;
+    if let Ok(mut s) = store.lock() {
+        if let Some(acc) = s.accounts.get_mut(account_id) {
+            if acc.is_chatgpt_oauth()
+                && acc
+                    .proxy_node
+                    .as_deref()
+                    .is_some_and(|n| !n.trim().is_empty())
+            {
+                acc.proxy_error_streak = acc.proxy_error_streak.saturating_add(1);
+                acc.last_proxy_error_at = Some(Utc::now().timestamp());
+                acc.last_proxy_error = Some(short_reason);
+                changed = true;
+                let _ = s.save();
+            }
+        }
+    }
+    if changed {
+        if let Some(app) = app_handle {
+            let _ = app.emit("accounts-updated", ());
+        }
+    }
+}
+
+fn clear_proxy_node_failure(
+    store: &Arc<Mutex<AccountStore>>,
+    app_handle: Option<&tauri::AppHandle>,
+    account_id: &str,
+) {
+    if account_id.is_empty() {
+        return;
+    }
+    let mut changed = false;
+    if let Ok(mut s) = store.lock() {
+        if let Some(acc) = s.accounts.get_mut(account_id) {
+            if acc.proxy_error_streak > 0
+                || acc.last_proxy_error_at.is_some()
+                || acc.last_proxy_error.is_some()
+            {
+                acc.proxy_error_streak = 0;
+                acc.last_proxy_error_at = None;
+                acc.last_proxy_error = None;
+                changed = true;
+                let _ = s.save();
+            }
+        }
+    }
+    if changed {
+        if let Some(app) = app_handle {
+            let _ = app.emit("accounts-updated", ());
+        }
+    }
 }
 
 fn routing_override_for_account(state: &ProxyState, account_id: &str) -> Option<String> {
@@ -12730,6 +12889,96 @@ mod tests {
             let s = store.lock().unwrap();
             assert_eq!(s.accounts["a"].empty_response_streak, 0);
             assert!(s.accounts["a"].routing_override.is_none());
+        }
+    }
+
+    #[test]
+    fn proxy_node_failure_tracks_streak_and_clears_on_success_or_node_switch() {
+        let mut s = AccountStore::default();
+        let acc = crate::account::Account {
+            id: "a".into(),
+            name: "test@example.com".into(),
+            auth_json: serde_json::json!({}),
+            refresh_token: None,
+            created_at: Utc::now(),
+            last_used: None,
+            notes: None,
+            account_expires_at: None,
+            window_priming: crate::account::WindowPrimingState::default(),
+            cached_quota: None,
+            keepalive: crate::account::KeepaliveState::default(),
+            is_banned: false,
+            is_token_invalid: false,
+            is_logged_out: false,
+            kind: crate::account::AccountKind::ChatgptOauth,
+            relay_base_url: None,
+            relay_homepage: None,
+            relay_usage_preset: None,
+            relay_usage_cookie: None,
+            relay_usage_cache: None,
+            relay_model_map: None,
+            relay_model_catalog: Vec::new(),
+            relay_model_fallback: None,
+            relay_protocol: None,
+            relay_category: None,
+            is_session_anchor: false,
+            text_auto_switch_enabled: true,
+            image_auto_switch_enabled: true,
+            routing_prefs_revision: 0,
+            workspace_name: None,
+            workspace_role: None,
+            empty_response_streak: 0,
+            last_empty_response_at: None,
+            routing_override: None,
+            proxy_node: None,
+            proxy_error_streak: 0,
+            last_proxy_error_at: None,
+            last_proxy_error: None,
+        };
+        s.accounts.insert("a".into(), acc);
+        let store = Arc::new(Mutex::new(s));
+
+        // Unbound account (proxy_node = None) is not flagged.
+        record_proxy_node_failure(&store, None, "a", "TLS handshake EOF");
+        assert_eq!(store.lock().unwrap().accounts["a"].proxy_error_streak, 0);
+
+        // Bind a proxy node and record failures.
+        store.lock().unwrap().accounts.get_mut("a").unwrap().proxy_node = Some("同国-英国".into());
+        record_proxy_node_failure(&store, None, "a", "TLS handshake EOF");
+        record_proxy_node_failure(&store, None, "a", "SOCKS5 connect error");
+        {
+            let guard = store.lock().unwrap();
+            let a = &guard.accounts["a"];
+            assert_eq!(a.proxy_error_streak, 2);
+            assert!(a.last_proxy_error_at.is_some());
+            assert_eq!(a.last_proxy_error.as_deref(), Some("SOCKS5 connect error"));
+        }
+
+        // Recovery clears streak & error.
+        clear_proxy_node_failure(&store, None, "a");
+        {
+            let guard = store.lock().unwrap();
+            let a = &guard.accounts["a"];
+            assert_eq!(a.proxy_error_streak, 0);
+            assert!(a.last_proxy_error_at.is_none());
+            assert!(a.last_proxy_error.is_none());
+        }
+
+        // Switching proxy_node via AccountStore::set_proxy_node_for_account also clears it.
+        record_proxy_node_failure(&store, None, "a", "connection refused");
+        assert_eq!(store.lock().unwrap().accounts["a"].proxy_error_streak, 1);
+        store
+            .lock()
+            .unwrap()
+            .set_proxy_node_for_account("a", Some("Self-LA-5804-Reality".into()))
+            .unwrap();
+        {
+            let guard = store.lock().unwrap();
+            let a = &guard.accounts["a"];
+            assert_eq!(a.proxy_node.as_deref(), Some("Self-LA-5804-Reality"));
+            assert_eq!(a.proxy_error_streak, 0);
+            assert!(a.last_proxy_error_at.is_none());
+            assert!(a.last_proxy_error.is_none());
         }
     }
 
