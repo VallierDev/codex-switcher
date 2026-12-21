@@ -63,9 +63,9 @@ pub async fn fetch_image_quota(base_url: &str, secret: &str) -> Result<Value, St
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 const PROBE_TIMEOUT_SECS: u64 = 2;
 // Without a separate connect limit, an address that silently drops packets only fails
-// at the total timeout, where it looks the same as a slow Server. Looser than the
-// probe (which has to finish a whole request in 2s), and short enough to fire inside
-// the 5s/12s limits callers wrap around these requests.
+// at the total timeout (10-100s). Looser than the probe (which has to finish a whole
+// request in 2s), and short enough to fire inside the 5s/12s limits callers wrap around
+// these requests.
 const CONNECT_TIMEOUT_SECS: u64 = 3;
 // 之前 60s：每分钟一次重探，破网情况下每分钟烧一次 2s LAN timeout（即便已经知道 LAN
 // 不通）。300s 折衷：缓存命中率高得多，路径切换（家 LAN 回到办公室 WiFi）也只要等 5 min。
@@ -111,16 +111,17 @@ pub fn invalidate_cached_url() {
 fn invalidate_cached_url_if(failed: &str) {
     if let Ok(mut g) = url_cache().lock() {
         if g.as_ref().is_some_and(|c| trim_url(&c.url) == trim_url(failed)) {
-            eprintln!("[remote_client] {} 连接失败，作废地址缓存，下次重新探测", failed);
+            eprintln!("[remote_client] {} 无响应，作废地址缓存，下次重新探测", failed);
             *g = None;
         }
     }
 }
 
-/// The connection could not be made, or broke before a response arrived. An HTTP error
-/// status is a response, and a timeout after connecting may just be a slow Server.
+/// No response arrived: the connection failed, broke, or timed out. An HTTP error status
+/// is a response. Timeouts count because a local SSH tunnel still accepts connections
+/// while its far end is gone; if the Server was only slow, the cost is one extra probe.
 fn is_connection_failure(error: &reqwest::Error) -> bool {
-    error.is_connect() || (error.is_request() && !error.is_timeout())
+    error.is_connect() || error.is_request()
 }
 
 trait SendToServer {
@@ -1337,7 +1338,6 @@ mod address_cache_tests {
     enum Reply {
         Status(u16),
         HangUp,
-        Never,
     }
 
     /// Answers /health with 200 and everything else with `reply`; counts the latter.
@@ -1360,10 +1360,6 @@ mod address_cache_tests {
                         _ if health => 200,
                         Reply::Status(status) => status,
                         Reply::HangUp => return,
-                        Reply::Never => {
-                            tokio::time::sleep(Duration::from_secs(30)).await;
-                            return;
-                        }
                     };
                     let body = r#"{"auth_json":{},"refresh_token":null}"#;
                     let _ = socket
@@ -1406,7 +1402,7 @@ mod address_cache_tests {
     }
 
     #[tokio::test]
-    async fn http_errors_and_slow_responses_keep_the_address() {
+    async fn http_errors_keep_the_address() {
         let _cache = CACHE.lock().await;
         for status in [401, 404, 500, 503] {
             let (url, _) = server(Reply::Status(status)).await;
@@ -1414,20 +1410,29 @@ mod address_cache_tests {
             assert!(fetch_token(&url, "test-secret", "test").await.is_err());
             assert_eq!(cached_url(), Some(url), "HTTP {status}");
         }
-        let (slow, hits) = server(Reply::Never).await;
-        set_cached_url(&slow);
+        invalidate_cached_url();
+    }
+
+    #[tokio::test]
+    async fn an_address_that_accepts_but_never_answers_is_replaced() {
+        let _cache = CACHE.lock().await;
+        // Like a local SSH tunnel whose far end is gone: connecting works, nothing returns.
+        let tunnel = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hung = format!("http://{}", tunnel.local_addr().unwrap());
+        let (alive, _) = server(Reply::Status(200)).await;
+        set_cached_url(&hung);
         let error = Client::builder()
             .no_proxy()
             .timeout(Duration::from_millis(300))
             .build()
             .unwrap()
-            .get(&slow)
-            .send_to(&slow)
+            .get(&hung)
+            .send_to(&hung)
             .await
             .unwrap_err();
-        assert!(error.is_timeout());
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-        assert_eq!(cached_url(), Some(slow));
+        assert!(error.is_timeout() && !error.is_connect());
+        assert_eq!(cached_url(), None);
+        assert_eq!(resolve_base_url(&hung, &alive).await.unwrap(), alive);
         invalidate_cached_url();
     }
 
