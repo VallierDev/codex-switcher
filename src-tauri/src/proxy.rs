@@ -6055,6 +6055,31 @@ fn account_id_for_token_in_store(store: &AccountStore, token: &str) -> Option<St
         .map(|account| account.id.clone())
 }
 
+/// Account whose exit node and device identity a request must use. Falls back to the JWT
+/// identity: a token rotated in the store mid-request no longer matches by value, and an
+/// unresolved account would be sent from the default IP.
+fn egress_account_id_for_token(state: &ProxyState, token: &str) -> Option<String> {
+    let store = state.store.lock().ok()?;
+    egress_account_id_in_store(&store, token)
+}
+
+fn egress_account_id_in_store(store: &AccountStore, token: &str) -> Option<String> {
+    account_id_for_token_in_store(store, token).or_else(|| {
+        let email = crate::proxy_nodes::email_from_jwt(token)?;
+        let mut same_email: Vec<_> = store
+            .accounts
+            .values()
+            .filter(|a| {
+                a.is_chatgpt_oauth()
+                    && crate::proxy_nodes::normalize_email_key(&a.name).as_deref() == Some(&email)
+            })
+            .collect();
+        // Every account of one email shares a node; prefer a bound one, then a stable order.
+        same_email.sort_by_key(|a| (a.proxy_node.is_none(), a.id.clone()));
+        same_email.first().map(|a| a.id.clone())
+    })
+}
+
 fn chatgpt_account_id_for_token(state: &ProxyState, token: &str) -> Option<String> {
     let store = state.store.lock().ok()?;
 
@@ -6888,7 +6913,7 @@ async fn forward_with_client(
         state.store.lock().ok().and_then(|s|s.accounts.get(id).and_then(|a|AccountStore::extract_account_id(&a.auth_json)))
     } else { chatgpt_account_id_for_token(state, token) };
     bind_reqwest_upstream_identity(&mut headers, token, chatgpt_account_id.as_deref());
-    let resolved_account_id = pinned_id.clone().or(chat_account_id).or_else(|| account_store_id_for_token(state, token));
+    let resolved_account_id = pinned_id.clone().or(chat_account_id).or_else(|| egress_account_id_for_token(state, token));
     let identity = client_identity_for_account(state, resolved_account_id.as_deref());
     unify_client_identity_headers(&mut headers, &identity);
     let unified_body = std::str::from_utf8(body)
@@ -9004,7 +9029,7 @@ async fn handle_websocket(
         }
     }
 
-    let mut socket_account_id = account_store_id_for_token(&state, &token);
+    let mut socket_account_id = egress_account_id_for_token(&state, &token);
     if is_chatgpt {
         if let Some((id, spread_token)) = ws_spread_account(&state, req.headers()) {
             if socket_account_id.as_deref() != Some(id.as_str()) {
@@ -9175,7 +9200,7 @@ async fn handle_websocket(
                     chatgpt_account_id.as_deref(),
                 );
                 apply_ws_routing_override(&state, tok, r.headers_mut());
-                let tok_aid = account_store_id_for_token(&state, tok);
+                let tok_aid = egress_account_id_for_token(&state, tok);
                 unify_client_identity_headers(
                     r.headers_mut(),
                     &client_identity_for_account(&state, tok_aid.as_deref()),
@@ -9230,7 +9255,7 @@ async fn handle_websocket(
                             chatgpt_account_id.as_deref(),
                         );
                         apply_ws_routing_override(&state, &cur_token, r.headers_mut());
-                        let cur_aid = account_store_id_for_token(&state, &cur_token);
+                        let cur_aid = egress_account_id_for_token(&state, &cur_token);
                         unify_client_identity_headers(
                             r.headers_mut(),
                             &client_identity_for_account(&state, cur_aid.as_deref()),
@@ -9325,7 +9350,7 @@ async fn handle_websocket(
                 match silent_refresh_current(&state).await {
                     SilentRefreshOutcome::Refreshed(new_tok) => {
                         let new_chatgpt = new_tok.starts_with("eyJ");
-                        let new_aid = account_store_id_for_token(&state, &new_tok);
+                        let new_aid = egress_account_id_for_token(&state, &new_tok);
                         match make_upstream_req(&new_tok, new_chatgpt, relay_base_url.as_deref()) {
                             Some(r) => match connect_ws_for_account(&state, new_aid.as_deref(), r).await {
                                 Ok(c) => {
@@ -12074,6 +12099,29 @@ mod tests {
         assert!(model_ws_body(r#"{"type":"session.update"}"#, Some(&hint))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn a_rotated_token_keeps_its_accounts_exit_node() {
+        use base64::Engine as _;
+        let jwt = |email: &str, sig: &str| {
+            let payload = serde_json::json!({"https://api.openai.com/profile": {"email": email}});
+            let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string());
+            format!("eyJhbGciOiJub25lIn0.{b64}.{sig}")
+        };
+        let mut store = AccountStore::default();
+        for (id, email, node) in [("a", "a@x.com", "NodeA"), ("b", "b@x.com", "NodeB")] {
+            let acc: crate::account::Account = serde_json::from_value(serde_json::json!({
+                "id": id, "name": email, "kind": "chatgpt_oauth", "created_at": "2026-01-01T00:00:00Z",
+                "auth_json": {"tokens": {"access_token": jwt(email, "new")}}, "proxy_node": node
+            }))
+            .unwrap();
+            store.accounts.insert(id.into(), acc);
+        }
+        assert_eq!(account_id_for_token_in_store(&store, &jwt("b@x.com", "old")), None);
+        assert_eq!(egress_account_id_in_store(&store, &jwt("b@x.com", "old")).as_deref(), Some("b"));
+        assert_eq!(egress_account_id_in_store(&store, &jwt("a@x.com", "new")).as_deref(), Some("a"));
+        assert_eq!(egress_account_id_in_store(&store, &jwt("c@x.com", "old")), None);
     }
 
     #[test]

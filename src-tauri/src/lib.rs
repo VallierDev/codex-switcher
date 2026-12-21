@@ -2432,6 +2432,19 @@ struct QuotaRefreshTarget {
     prime_due: WindowPrimeDue,
 }
 
+/// 普通轮询排队：按「上次成功」与「上次尝试」中较晚者排，最久没轮到的在前。
+/// 只看 updated_at 的话，一直查询失败的号永远最旧，batch=1 时会独占唯一名额，其它号再也刷不到。
+fn sort_by_refresh_turn(
+    targets: &mut [QuotaRefreshTarget],
+    last_attempt: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+) {
+    targets.sort_by_key(|t| {
+        last_attempt
+            .get(&t.id)
+            .map_or(t.updated_at, |at| t.updated_at.max(*at))
+    });
+}
+
 /// Plus 的 5h 窗口回满后立即切过去，不依赖下一次请求触发 429 或其它选号信号。
 /// 额度刷新循环每轮调用一次；只对已确认可用的 Plus 生效，避免把周限额耗尽的号切进来。
 fn switch_to_ready_plus_if_needed(
@@ -3024,6 +3037,7 @@ pub fn start_quota_refresh(
     spawn_client_routing_sync(store.clone(), app_handle.clone());
     tauri::async_runtime::spawn(async move {
         println!("[QuotaRefresh] 定时额度刷新已启动");
+        let mut last_attempt = std::collections::HashMap::new();
 
         loop {
             let (
@@ -3461,7 +3475,7 @@ pub fn start_quota_refresh(
                     })
                     .cloned()
                     .collect();
-                rest.sort_by_key(|target| target.updated_at);
+                sort_by_refresh_turn(&mut rest, &last_attempt);
 
                 if !expired.is_empty() {
                     println!(
@@ -3495,6 +3509,7 @@ pub fn start_quota_refresh(
                 let id = &target.id;
                 let name = &target.name;
                 println!("[QuotaRefresh] 刷新 {} ...", name);
+                last_attempt.insert(id.clone(), chrono::Utc::now());
 
                 let (at, aid, rt, is_uid_dup) = {
                     let s = store.lock().unwrap();
@@ -4665,23 +4680,63 @@ async fn consume_reset_credit(
 
 /// An isolated CODEX_HOME must not pin a retired model. Let the installed
 /// authenticated CLI select its current account-compatible model.
+///
+/// `system_proxy_fallback` must stay off: with it codex silently retries through the
+/// macOS system proxy (= default exit IP) whenever the node errors. The daemon must
+/// stay off too: it outlives the terminal and keeps whatever proxy it started with.
 fn codex_terminal_default_config() -> &'static str {
-    "model_reasoning_effort = \"low\"\napproval_policy = \"never\"\nsandbox_mode = \"read-only\"\n"
+    "model_reasoning_effort = \"low\"\napproval_policy = \"never\"\nsandbox_mode = \"read-only\"\n\n[features]\nsystem_proxy_fallback = false\ndaemon_auto_start = false\ndaemon_updates = false\n"
 }
 
-/// 用指定账号在「隔离 CODEX_HOME + 直连 OpenAI」下打开一个交互式 codex 终端。
+fn withhold_refresh_token(auth: &mut serde_json::Value) {
+    if let Some(tokens) = auth.get_mut("tokens").and_then(|t| t.as_object_mut()) {
+        // codex requires the field to be present.
+        tokens.insert("refresh_token".into(), "".into());
+    }
+    if let Some(obj) = auth.as_object_mut() {
+        // A stale timestamp alone makes codex attempt a refresh at startup.
+        obj.insert("last_refresh".into(), chrono::Utc::now().to_rfc3339().into());
+        obj.remove("refresh_token");
+    }
+}
+
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Everything codex and its children send goes to `bridge_port`, overriding any proxy
+/// inherited from the user's shell.
+fn codex_terminal_script(codex_home: &str, bridge_port: u16, name: &str, node: &str, exit: &str) -> String {
+    let proxy = format!("http://127.0.0.1:{bridge_port}");
+    let mut script = format!("export CODEX_HOME={}\n", sh_quote(codex_home));
+    for key in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "WSS_PROXY", "WS_PROXY"] {
+        script += &format!("export {key}={proxy} {}={proxy}\n", key.to_ascii_lowercase());
+    }
+    script += "export NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1\n";
+    // A daemon left by an earlier launch would keep using that launch's exit.
+    script += "codex app-server daemon stop >/dev/null 2>&1\nclear\n";
+    script += &format!(
+        "echo {}\necho {}\ncodex\n",
+        sh_quote(&format!("账号: {name} — 在下面直接发一句 你好 即可触发 referral 兑现")),
+        sh_quote(&format!("出口: {node} · {exit}（节点断开时会报错，不会改走默认网络）")),
+    );
+    script
+}
+
+/// 用指定账号在「隔离 CODEX_HOME + 账号绑定的出口节点」下打开一个交互式 codex 终端。
 ///
 /// 用途：referral 兑现需要"真 codex CLI 的 turn"——手搓 API 不算数。这里给该号
-/// 单独建一个 CODEX_HOME（塞它自己的 auth.json + 默认 openai provider 直连，
+/// 单独建一个 CODEX_HOME（塞它自己的 auth.json + 默认 openai provider，
 /// **不走 codex-switcher proxy**，避免被改写成激活账号），再开 Terminal 跑 codex，
 /// 你在里面发一句"你好"即可触发兑现（前提：该号已在网页完成 referral 接受）。
+/// 未绑节点或节点不通时拒绝启动。
 ///
-/// 注意：codex 启动会刷新并轮换 refresh_token，本号在 store/Server 里的副本会变旧。
-/// 薅 referral 不依赖回写（奖励照样到账），但该 free 号之后可能因 token 失步被吊销——
-/// 一次性号可不管。
+/// 不给 codex refresh_token：它是一次性轮换的，codex 自己刷新会让 store/Server 里那份失效。
+/// access_token 启动前取最新的（约 10 天有效），过期后重新点一次按钮即可。
 #[tauri::command]
-fn open_codex_terminal(state: State<AppState>, id: String) -> Result<String, String> {
-    let (auth_json, name) = {
+async fn open_codex_terminal(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    resolve_account_access_token(&state, &id, "PROVIDER_ACCOUNT:该 Provider 账号不支持 codex 终端").await?;
+    let (mut auth, name) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let acc = store
             .accounts
@@ -4694,7 +4749,6 @@ fn open_codex_terminal(state: State<AppState>, id: String) -> Result<String, Str
     };
 
     // auth_json 已是 codex 格式（{last_refresh, tokens:{...}}），补上 OPENAI_API_KEY: null
-    let mut auth = auth_json;
     if !auth.is_object() {
         return Err("账号 auth_json 结构异常".to_string());
     }
@@ -4709,6 +4763,13 @@ fn open_codex_terminal(state: State<AppState>, id: String) -> Result<String, Str
         obj.entry("OPENAI_API_KEY".to_string())
             .or_insert(serde_json::Value::Null);
     }
+    withhold_refresh_token(&mut auth);
+
+    let node = proxy_nodes::required_node_for_account(&id)?;
+    let bridge_port = proxy_nodes::http_connect_bridge(&node).await?;
+    let exit = proxy_nodes::exit_ip_via_http_proxy(bridge_port)
+        .await
+        .map_err(|e| format!("出口节点 {node} 不通，已拒绝启动: {e}"))?;
 
     // 隔离 CODEX_HOME：~/.codex-switcher/codex-launch/<id>/
     let home = dirs::home_dir()
@@ -4722,24 +4783,22 @@ fn open_codex_terminal(state: State<AppState>, id: String) -> Result<String, Str
         serde_json::to_string(&auth).map_err(|e| e.to_string())?,
     )
     .map_err(|e| format!("写 auth.json 失败: {}", e))?;
-    // 默认 openai provider（直连 chatgpt.com），不设 model_provider = 不走 switcher proxy
-    let config = codex_terminal_default_config();
-    std::fs::write(home.join("config.toml"), config)
+    // 默认 openai provider，不设 model_provider = 不走 switcher proxy
+    std::fs::write(home.join("config.toml"), codex_terminal_default_config())
         .map_err(|e| format!("写 config.toml 失败: {}", e))?;
+    let script_path = home.join("launch.sh");
+    std::fs::write(
+        &script_path,
+        codex_terminal_script(&home.to_string_lossy(), bridge_port, &name, &node, &exit),
+    )
+    .map_err(|e| format!("写启动脚本失败: {}", e))?;
 
     // 开 Terminal.app 跑 codex（登录 shell 有 PATH，能找到 codex）
-    let home_str = home
-        .to_string_lossy()
+    let command = format!("sh {}", sh_quote(&script_path.to_string_lossy()))
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
-    let inner = format!(
-        "export CODEX_HOME=\\\"{}\\\"; clear; echo '账号: {} — 在下面直接发一句 你好 即可触发 referral 兑现'; codex",
-        home_str,
-        name.replace('\'', "")
-    );
     let script = format!(
-        "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
-        inner
+        "tell application \"Terminal\"\nactivate\ndo script \"{command}\"\nend tell"
     );
     Command::new("osascript")
         .arg("-e")
@@ -4747,7 +4806,7 @@ fn open_codex_terminal(state: State<AppState>, id: String) -> Result<String, Str
         .spawn()
         .map_err(|e| format!("打开 Terminal 失败: {}", e))?;
 
-    Ok(format!("已为 {} 打开 codex 终端", name))
+    Ok(format!("已为 {name} 打开 codex 终端（出口 {node} · {exit}）"))
 }
 
 /// 将当前 Codex auth.json 强制同步到指定账号
@@ -6113,12 +6172,110 @@ fn set_proxy_env(port: u16, enable: bool) -> Result<String, String> {
         Err(e) => results.push(format!("config.toml(失败: {})", e)),
     }
 
+    // ── 4. codex 不经过 openai_base_url 的请求（工作区检查 / 统计 / 刷新）走账号节点 ──
+    match set_codex_exit_proxy(&home.join(".codex"), enable) {
+        Ok(_) => results.push(".codex/.env".to_string()),
+        Err(e) => results.push(format!(".codex/.env(失败: {})", e)),
+    }
+
     let status = if enable { "已设置" } else { "已移除" };
     Ok(format!(
         "{} OPENAI_BASE_URL ({})。\n终端：新窗口生效\nCodex App：重启后生效",
         status,
         results.join(", ")
     ))
+}
+
+fn set_codex_exit_proxy(codex_home: &std::path::Path, enable: bool) -> Result<(), String> {
+    for (name, edit) in [
+        (".env", codex_exit_env as fn(&str, bool) -> String),
+        ("config.toml", codex_exit_config),
+    ] {
+        let path = codex_home.join(name);
+        let old = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.to_string()),
+        };
+        let new = edit(&old, enable);
+        if new != old {
+            std::fs::write(&path, new).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// codex loads `$CODEX_HOME/.env` at startup, overriding the shell's own proxy variables.
+fn codex_exit_env(content: &str, enable: bool) -> String {
+    const BEGIN: &str = "# >>> codex-switcher exit proxy";
+    const END: &str = "# <<< codex-switcher exit proxy";
+    let mut inside = false;
+    let mut out = String::new();
+    for line in content.lines() {
+        if line == BEGIN {
+            inside = true;
+        }
+        if !inside {
+            out += line;
+            out.push('\n');
+        }
+        if line == END {
+            inside = false;
+        }
+    }
+    if enable {
+        let proxy = format!("http://127.0.0.1:{}", proxy_nodes::CODEX_EXIT_PORT);
+        let direct = "localhost,127.0.0.1,::1,.local,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
+        out += &format!("{BEGIN}\n");
+        for (key, value) in [
+            ("HTTPS_PROXY", proxy.as_str()),
+            ("HTTP_PROXY", ""),
+            ("ALL_PROXY", ""),
+            ("NO_PROXY", direct),
+        ] {
+            out += &format!("{key}={value}\n{}={value}\n", key.to_ascii_lowercase());
+        }
+        out += &format!("{END}\n");
+    }
+    out
+}
+
+/// - `system_proxy_fallback`: otherwise codex retries through the default exit on any error.
+/// - `exclude`: keeps the proxy out of the commands codex runs (git, npm, ...).
+fn codex_exit_config(content: &str, enable: bool) -> String {
+    const MARK: &str = "# codex-switcher-exit";
+    let mut lines: Vec<String> = content
+        .lines()
+        .filter(|l| !l.ends_with(MARK))
+        .map(str::to_string)
+        .collect();
+    if enable {
+        for (section, key, value) in [
+            ("features", "system_proxy_fallback", "false"),
+            ("shell_environment_policy", "exclude", "[\"*_PROXY\"]"),
+        ] {
+            let entry = format!("{key} = {value} {MARK}");
+            let header = lines.iter().position(|l| l.trim() == format!("[{section}]"));
+            let Some(header) = header else {
+                lines.push(format!("[{section}] {MARK}"));
+                lines.push(entry);
+                continue;
+            };
+            let end = lines[header + 1..]
+                .iter()
+                .position(|l| l.trim_start().starts_with('['))
+                .map_or(lines.len(), |i| header + 1 + i);
+            let existing = (header + 1..end)
+                .find(|&i| lines[i].split('=').next().is_some_and(|k| k.trim() == key));
+            match existing {
+                // The user's own exclude list is theirs to manage.
+                Some(_) if key == "exclude" => {}
+                Some(i) => lines[i] = entry,
+                None => lines.insert(header + 1, entry),
+            }
+        }
+    }
+    if lines.is_empty() { String::new() } else { lines.join("\n") + "\n" }
 }
 
 /// 读写 ~/.codex/config.toml 的 openai_base_url 字段
@@ -7175,6 +7332,8 @@ pub fn run() {
                 println!("[Proxy] 本地代理未开启，跳过启动");
             }
 
+            tauri::async_runtime::spawn(proxy_nodes::serve_codex_exit_proxy());
+
             // 启动 Remote Mode HTTP API（仅在 mode=server 时）
             let (remote_mode, remote_port, remote_bind, remote_secret) = state
                 .store
@@ -7577,12 +7736,106 @@ mod tests {
     }
 
     #[test]
+    fn a_permanently_failing_account_does_not_starve_quota_refresh() {
+        let base = chrono::Utc::now() - chrono::Duration::hours(5);
+        let mut targets: Vec<_> = ["failing", "b", "c"]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| super::QuotaRefreshTarget {
+                id: id.to_string(),
+                name: id.to_string(),
+                updated_at: base + chrono::Duration::minutes(i as i64),
+                window_expired: false,
+                plus_watch: false,
+                prime_due: Default::default(),
+            })
+            .collect();
+        let mut last_attempt = std::collections::HashMap::new();
+        let mut picked = Vec::new();
+        // Nothing here ever advances updated_at, i.e. every query fails.
+        for round in 0..6 {
+            super::sort_by_refresh_turn(&mut targets, &last_attempt);
+            picked.push(targets[0].id.clone());
+            last_attempt.insert(
+                targets[0].id.clone(),
+                base + chrono::Duration::hours(1) + chrono::Duration::minutes(round),
+            );
+        }
+        assert_eq!(picked, ["failing", "b", "c", "failing", "b", "c"]);
+    }
+
+    #[test]
     fn codex_terminal_config_leaves_model_to_installed_cli() {
         let config = codex_terminal_default_config();
         assert!(!config.lines().any(|line| {
             line.split_once('=').is_some_and(|(key, _)| key.trim() == "model")
         }));
         assert!(config.contains("sandbox_mode = \"read-only\""));
+    }
+
+    #[test]
+    fn launched_codex_never_receives_the_refresh_token() {
+        let mut auth = serde_json::json!({
+            "refresh_token": "rt_secret", "last_refresh": "2020-01-01T00:00:00Z",
+            "tokens": {"access_token": "at", "refresh_token": "rt_secret", "account_id": "x"}
+        });
+        super::withhold_refresh_token(&mut auth);
+        assert!(!auth.to_string().contains("rt_secret"));
+        assert_eq!(auth["tokens"]["refresh_token"], "");
+        assert_eq!(auth["tokens"]["access_token"], "at");
+        assert!(auth["last_refresh"].as_str().unwrap() > "2026");
+    }
+
+    #[test]
+    fn codex_exit_settings_are_idempotent_and_fully_reversible() {
+        let config = "model = \"m\"\n\n[features]\ngoals = true\n\n[shell_environment_policy.set]\nA = \"1\"\n";
+        let on = super::codex_exit_config(config, true);
+        assert!(on.contains("[features]\nsystem_proxy_fallback = false # codex-switcher-exit\ngoals = true"));
+        assert!(on.contains("[shell_environment_policy] # codex-switcher-exit\nexclude = [\"*_PROXY\"]"));
+        assert_eq!(super::codex_exit_config(&on, true), on);
+        assert_eq!(super::codex_exit_config(&on, false), config);
+
+        let own = "[shell_environment_policy]\nexclude = [\"FOO\"]\n[features]\nsystem_proxy_fallback = true\n";
+        let on = super::codex_exit_config(own, true);
+        assert!(on.contains("exclude = [\"FOO\"]") && !on.contains("*_PROXY"));
+        assert_eq!(on.matches("system_proxy_fallback").count(), 1);
+
+        let env = "MY_KEY=1\n";
+        let on = super::codex_exit_env(env, true);
+        assert!(on.contains("\nHTTPS_PROXY=http://127.0.0.1:18082\n") && on.starts_with(env));
+        assert_eq!(super::codex_exit_env(&on, true), on);
+        assert_eq!(super::codex_exit_env(&on, false), env);
+        assert_eq!(super::codex_exit_env("", false), "");
+    }
+
+    #[test]
+    fn codex_terminal_cannot_leave_through_the_default_exit() {
+        let (_, features) = codex_terminal_default_config().split_once("[features]\n").unwrap();
+        for feature in ["system_proxy_fallback", "daemon_auto_start", "daemon_updates"] {
+            assert!(features.lines().any(|l| l == format!("{feature} = false")), "{feature}");
+        }
+        // Run the real script with a stub codex, from a shell that already has a proxy.
+        let dir = std::env::temp_dir().join(format!("codex-launch-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = dir.join("codex");
+        std::fs::write(&stub, "#!/bin/sh\n[ $# = 0 ] && env\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(super::codex_terminal_script("/tmp/it's home", 4321, "a'b@x.com", "Node", "1.2.3.4 US"))
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("https_proxy", "http://127.0.0.1:17890")
+            .env("NO_PROXY", "chatgpt.com")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let env = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(env.contains("CODEX_HOME=/tmp/it's home\n"), "{env}");
+        for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "ALL_PROXY", "all_proxy"] {
+            assert!(env.contains(&format!("{key}=http://127.0.0.1:4321\n")), "{key}: {env}");
+        }
+        assert!(!env.contains("17890") && !env.contains("NO_PROXY=chatgpt.com"));
     }
 
     #[test]

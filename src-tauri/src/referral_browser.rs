@@ -109,7 +109,10 @@ pub async fn get_desktop_referral_eligibility_browser(
     }
     // A successful ordinary usage GET anchors browser results to the selected identity.
     let user_agent = crate::desktop_ua::user_agent();
-    let baseline = crate::usage::usage_client()
+    let node = crate::proxy_nodes::required_node_for_account(&id)?;
+    let node_proxy = crate::proxy_nodes::required_port_for(&node)
+        .map(|port| url::Url::parse(&format!("socks5://127.0.0.1:{port}")).unwrap())?;
+    let baseline = crate::proxy_nodes::http_client_for_account_id(&id)?
         .get("https://chatgpt.com/backend-api/wham/usage")
         .bearer_auth(&token)
         .header("ChatGPT-Account-Id", &account_id)
@@ -153,6 +156,9 @@ pub async fn get_desktop_referral_eligibility_browser(
     )
     .title("只读邀请查询 / Read-only invitation query")
     .user_agent(&user_agent)
+    // Own exit and a throwaway cookie jar, so accounts share neither IP nor device cookies.
+    .proxy_url(node_proxy)
+    .incognito(true)
     .inner_size(1050.0, 760.0)
     .initialization_script(script)
     .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)

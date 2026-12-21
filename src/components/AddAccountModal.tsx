@@ -1005,7 +1005,9 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
                                         onChange={e => setOauthProxyNode(e.target.value)}
                                         style={{ width: '100%', fontSize: 12 }}
                                     >
-                                        <option value="">默认（Clash Verge · ChatGPT）</option>
+                                        {proxyNodes.length > 0
+                                            ? <option value="" disabled>请选择出口节点（必选）</option>
+                                            : <option value="">默认（Clash Verge · ChatGPT）</option>}
                                         {proxyNodes.some(n => n.group === 'annual250') && (
                                             <optgroup label="250 年费节点">
                                                 {proxyNodes
@@ -1095,20 +1097,23 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
                                     : '🌐 用指定节点打开独立 Chrome 授权（先选节点）'}
                             </button>
 
-                            <button
-                                className="btn btn-ghost btn-full"
-                                style={{ marginTop: '8px' }}
-                                onClick={handleOpenAILogin}
-                                disabled={loading}
-                            >
-                                {authLink ? '等待浏览器授权…' : loading && oauthStatus ? '处理中...' : '使用默认浏览器登录 OpenAI'}
-                            </button>
+                            {/* 默认浏览器只能从默认 IP 出口；有节点可选时不提供 */}
+                            {proxyNodes.length === 0 && (
+                                <button
+                                    className="btn btn-ghost btn-full"
+                                    style={{ marginTop: '8px' }}
+                                    onClick={handleOpenAILogin}
+                                    disabled={loading}
+                                >
+                                    {authLink ? '等待浏览器授权…' : loading && oauthStatus ? '处理中...' : '使用默认浏览器登录 OpenAI'}
+                                </button>
+                            )}
 
                             <button
                                 className="btn btn-ghost btn-full"
                                 style={{ marginTop: '8px' }}
                                 onClick={handleCopyOAuthLink}
-                                disabled={loading}
+                                disabled={loading || (proxyNodes.length > 0 && !oauthProxyNode)}
                                 type="button"
                                 title="不打开默认浏览器，把授权链接复制到剪贴板，由你粘贴到目标浏览器"
                             >
@@ -1131,7 +1136,9 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
                             {error && <div className="error-message" style={{ marginTop: '16px' }}>{error}</div>}
 
                             <div style={{ marginTop: '16px', fontSize: '12px', color: 'var(--text-tertiary)', textAlign: 'center' }}>
-                                授权将在你系统的默认浏览器中完成，安全可信。
+                                {proxyNodes.length > 0
+                                    ? '复制链接时，请粘贴到走同一节点的浏览器里打开。'
+                                    : '授权将在你系统的默认浏览器中完成，安全可信。'}
                             </div>
 
                             {!showPasteInput ? (

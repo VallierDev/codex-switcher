@@ -19,7 +19,7 @@ tauri-build = { version = "2.7.1", features = [] }
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
-tauri = { version = "2.12.1", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri = { version = "2.12.1", features = ["tray-icon", "image-png", "macos-private-api", "macos-proxy"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"

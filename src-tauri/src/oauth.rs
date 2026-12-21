@@ -139,8 +139,8 @@ pub async fn exchange_code_with_proxy(
 /// per-account rt 锁。OpenAI 的 rt 是单次使用 + 轮换：同账号并发 refresh 会让一方
 /// 拿到 `refresh_token_reused`，rt 链断掉 → 死号。这把锁保证同账号同时只有一次
 /// `refresh_access_token` 在飞，串行化所有调用点（Server 内的 quota_refresh /
-/// keepalive / anchor / fetch_token / UI 触发）。**所有 rt 旋转都应该走 `_locked`
-/// 版本**，裸 `refresh_access_token` 只留给 OAuth 初次换码（无 race，账号还没建）。
+/// keepalive / anchor / fetch_token / UI 触发）。**所有 rt 旋转都必须走 `_locked`
+/// 版本**，它同时保证请求走账号绑定的出口节点。
 fn rt_lock_for(account_id: &str) -> Arc<AsyncMutex<()>> {
     static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
@@ -180,7 +180,7 @@ fn remember_rotated_refresh_token(account_id: &str, refresh_token: Option<&Strin
 }
 
 /// 锁保护版的 `refresh_access_token`：同 account_id 强串行。
-/// 任何 Server 端调 OpenAI rotate rt 的地方都该用这个；裸版本只留给 OAuth 初次换码。
+/// 任何 Server 端调 OpenAI rotate rt 的地方都该用这个。
 pub async fn refresh_access_token_locked(
     account_id: &str,
     refresh_token: &str,
@@ -272,16 +272,6 @@ pub async fn refresh_access_token_locked_fresh(
     }
 
     res
-}
-
-/// 使用刷新令牌获取新访问令牌（默认客户端，供无账号上下文调用）
-pub async fn refresh_access_token(refresh_token: &str) -> Result<TokenResponse, String> {
-    refresh_access_token_with_client(
-        token_client(),
-        crate::codex_ua::codex_user_agent(),
-        refresh_token,
-    )
-    .await
 }
 
 async fn refresh_access_token_with_client(

@@ -503,6 +503,9 @@ pub async fn open_oauth_url_in_proxied_chrome(
     cmd.arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg(format!("--proxy-server=socks5://127.0.0.1:{port}"))
         .arg("--proxy-bypass-list=localhost;127.0.0.1")
+        // WebRTC UDP ignores --proxy-server and would expose the real IP to the login page.
+        .arg("--webrtc-ip-handling-policy=disable_non_proxied_udp")
+        .arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--new-window");

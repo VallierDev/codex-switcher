@@ -222,6 +222,58 @@ fn image_usage_from_headers(headers: &reqwest::header::HeaderMap, now: i64) -> O
     })
 }
 
+const WEEKLY_WINDOW_MIN_MINUTES: i64 = 3 * 24 * 60;
+
+/// Weekly allowance reported by shared-pool (non-imagegen) response headers.
+#[derive(Debug, PartialEq)]
+struct WeeklyUsage {
+    left: f64,
+    reset_at: Option<i64>,
+    /// Weekly-only Pro reports its weekly window as `primary`.
+    is_primary: bool,
+}
+
+impl WeeklyUsage {
+    fn apply_to(&self, q: &mut crate::account::CachedQuota) {
+        let (left, reset_at) = if self.is_primary {
+            (&mut q.five_hour_left, &mut q.five_hour_reset_at)
+        } else {
+            (&mut q.weekly_left, &mut q.weekly_reset_at)
+        };
+        *left = self.left;
+        if self.reset_at.is_some() {
+            *reset_at = self.reset_at;
+        }
+    }
+}
+
+/// Pick the weekly window by its length, not by header presence: weekly-only Pro sends a
+/// placeholder `secondary-used-percent: 0` with `secondary-window-minutes: 0`.
+fn weekly_usage_from_headers(headers: &reqwest::header::HeaderMap, now: i64) -> Option<WeeklyUsage> {
+    let is_imagegen_limit = headers
+        .get("x-codex-active-limit")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("imagegen"));
+    if is_imagegen_limit {
+        return None;
+    }
+    ["secondary", "primary"].into_iter().find_map(|window| {
+        let minutes = header_i64(headers, &format!("x-codex-{window}-window-minutes"))?;
+        if minutes < WEEKLY_WINDOW_MIN_MINUTES {
+            return None;
+        }
+        let used = header_f64(headers, &format!("x-codex-{window}-used-percent"))?;
+        let reset_at = header_i64(headers, &format!("x-codex-{window}-reset-at")).or_else(|| {
+            header_i64(headers, &format!("x-codex-{window}-reset-after-seconds")).map(|s| now + s)
+        });
+        Some(WeeklyUsage {
+            left: (100.0 - used).clamp(0.0, 100.0),
+            reset_at,
+            is_primary: window == "primary",
+        })
+    })
+}
+
 impl ImageLimits {
     pub(super) fn path() -> PathBuf {
         AccountStore::config_path().with_file_name("image-limits.json")
@@ -653,29 +705,14 @@ async fn successful_response(
     let usage = image_usage_from_headers(&headers, now);
     // Keep weekly cached_quota fresh from shared-pool headers so per-account `min_weekly_left_pct`
     // reserves stop immediately at the threshold instead of waiting for background polling.
-    let is_imagegen_limit = headers
-        .get("x-codex-active-limit")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().contains("imagegen"));
-    if !is_imagegen_limit {
-        let sec_used = header_f64(&headers, "x-codex-secondary-used-percent");
-        let pri_used = header_f64(&headers, "x-codex-primary-used-percent");
-        let pri_win_mins = header_i64(&headers, "x-codex-primary-window-minutes").unwrap_or(0);
-        if sec_used.is_some() || (pri_used.is_some() && pri_win_mins >= 3 * 24 * 60) {
-            if let Ok(mut store) = state.store.lock() {
-                if let Some(q) = store
-                    .accounts
-                    .get_mut(id)
-                    .and_then(|a| a.cached_quota.as_mut())
-                {
-                    if let Some(u) = sec_used {
-                        q.weekly_left = (100.0 - u).clamp(0.0, 100.0);
-                    } else if let Some(u) = pri_used {
-                        if pri_win_mins >= 3 * 24 * 60 {
-                            q.five_hour_left = (100.0 - u).clamp(0.0, 100.0);
-                        }
-                    }
-                }
+    if let Some(weekly) = weekly_usage_from_headers(&headers, now) {
+        if let Ok(mut store) = state.store.lock() {
+            if let Some(q) = store
+                .accounts
+                .get_mut(id)
+                .and_then(|a| a.cached_quota.as_mut())
+            {
+                weekly.apply_to(q);
             }
         }
     }
@@ -2590,6 +2627,72 @@ mod tests {
 
         let got = candidates(&store, None);
         assert_eq!(got, vec!["pro_ok".to_string(), "team_reset".to_string()]);
+    }
+
+    #[test]
+    fn weekly_headers_update_the_window_the_reserve_reads() {
+        let now = Utc::now().timestamp();
+        let headers = |pairs: &[(&'static str, String)]| {
+            let mut h = reqwest::header::HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, v.parse().unwrap());
+            }
+            h
+        };
+        let account = |five_left: f64, five_secs: i64, weekly_reset_at: Option<i64>| {
+            serde_json::from_value::<crate::account::Account>(serde_json::json!({
+                "id": "a", "name": "a", "kind": "chatgpt_oauth",
+                "created_at": "2026-01-01T00:00:00Z",
+                "auth_json": {"tokens": {"access_token": "tok"}},
+                "image_auto_switch_enabled": true,
+                "min_weekly_left_pct": 10,
+                "cached_quota": {
+                    "five_hour_left": five_left, "five_hour_reset": "",
+                    "five_hour_reset_at": now + 1_000, "primary_window_seconds": five_secs,
+                    "five_hour_label": if five_secs > 86_400 { "周限额" } else { "5H 限额" },
+                    "weekly_left": 100.0, "weekly_reset": "", "weekly_reset_at": weekly_reset_at,
+                    "weekly_label": "周限额", "plan_type": "pro", "is_valid_for_cli": true,
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }
+            }))
+            .unwrap()
+        };
+
+        // Weekly-only Pro, as sent by upstream: the secondary window is an empty placeholder.
+        let pro_headers = headers(&[
+            ("x-codex-active-limit", "premium".into()),
+            ("x-codex-primary-used-percent", "90".into()),
+            ("x-codex-primary-window-minutes", "10080".into()),
+            ("x-codex-primary-reset-at", (now + 5_000).to_string()),
+            ("x-codex-secondary-used-percent", "0".into()),
+            ("x-codex-secondary-window-minutes", "0".into()),
+            ("x-codex-secondary-reset-at", "".into()),
+        ]);
+        let mut pro = account(80.0, 604_800, None);
+        assert!(!pro.weekly_reserve_reached(now));
+        let usage = weekly_usage_from_headers(&pro_headers, now).unwrap();
+        usage.apply_to(pro.cached_quota.as_mut().unwrap());
+        let q = pro.cached_quota.as_ref().unwrap();
+        assert_eq!((q.five_hour_left, q.five_hour_reset_at), (10.0, Some(now + 5_000)));
+        assert_eq!((q.weekly_left, q.weekly_reset_at), (100.0, None));
+        assert!(pro.weekly_reserve_reached(now));
+
+        // Dual-window account: weekly is the secondary window; the 5h window is untouched.
+        let mut team = account(70.0, 18_000, Some(now + 9_000));
+        let team_headers = headers(&[
+            ("x-codex-primary-used-percent", "30".into()),
+            ("x-codex-primary-window-minutes", "300".into()),
+            ("x-codex-secondary-used-percent", "95".into()),
+            ("x-codex-secondary-window-minutes", "10080".into()),
+        ]);
+        let usage = weekly_usage_from_headers(&team_headers, now).unwrap();
+        usage.apply_to(team.cached_quota.as_mut().unwrap());
+        let q = team.cached_quota.as_ref().unwrap();
+        assert_eq!((q.five_hour_left, q.weekly_left), (70.0, 5.0));
+        assert!(team.weekly_reserve_reached(now));
+
+        // The dedicated 24h image pool says nothing about the weekly allowance.
+        assert_eq!(weekly_usage_from_headers(&image_headers("imagegen_premium", "99", now), now), None);
     }
 
     #[test]

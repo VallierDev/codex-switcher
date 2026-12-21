@@ -159,6 +159,12 @@ pub fn proxy_port_for(node: &str) -> Option<u16> {
     table().get(trimmed).copied()
 }
 
+pub fn required_port_for(node: &str) -> Result<u16, String> {
+    proxy_port_for(node).ok_or_else(|| {
+        format!("账号绑定的出口节点 {node} 不在本地节点表 nodes.json 中（fail-closed，禁止回退默认 IP）")
+    })
+}
+
 pub fn proxy_url_for(node: &str) -> Option<String> {
     proxy_port_for(node).map(|port| format!("socks5h://127.0.0.1:{port}"))
 }
@@ -338,6 +344,187 @@ pub async fn connect_via_socks5(
         other => return Err(format!("socks5 unknown atyp: {other}")),
     }
     Ok(stream)
+}
+
+/// Expose a SOCKS5 node as a loopback HTTP CONNECT proxy and return its port.
+///
+/// The codex CLI only speaks HTTP proxies: given `socks5h://` it still sends a raw
+/// `CONNECT` to the SOCKS port. The node is resolved per connection and a failure
+/// is reported to the caller, never routed around.
+pub async fn http_connect_bridge(node: &str) -> Result<u16, String> {
+    static BRIDGES: LazyLock<tokio::sync::Mutex<HashMap<String, u16>>> =
+        LazyLock::new(Default::default);
+    let node = node.trim().to_string();
+    required_port_for(&node)?;
+    let mut bridges = BRIDGES.lock().await;
+    if let Some(port) = bridges.get(&node) {
+        return Ok(*port);
+    }
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e| format!("启动节点桥接失败: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let bridge_node = node.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((client, _)) => {
+                    let node = bridge_node.clone();
+                    tokio::spawn(async move {
+                        serve_connect(client, |_| Exit::node(&node)).await;
+                    });
+                }
+                Err(e) => {
+                    eprintln!("[NodeBridge] {bridge_node} accept 失败: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }
+        }
+    });
+    bridges.insert(node, port);
+    Ok(port)
+}
+
+/// Loopback port of the exit proxy used by the everyday codex (`~/.codex`).
+pub const CODEX_EXIT_PORT: u16 = 18082;
+
+enum Exit {
+    Socks(u16),
+    Direct,
+    Blocked(String),
+}
+
+impl Exit {
+    fn node(node: &str) -> Self {
+        required_port_for(node).map_or_else(Exit::Blocked, Exit::Socks)
+    }
+}
+
+fn is_openai_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    ["chatgpt.com", "openai.com", "openai.org", "oaiusercontent.com", "oaistatic.com"]
+        .iter()
+        .any(|d| host == *d || host.strip_suffix(d).is_some_and(|sub| sub.ends_with('.')))
+}
+
+/// OpenAI traffic of the everyday codex leaves through the node of whichever account is
+/// logged in on disk, looked up per connection so it follows account switches.
+fn codex_exit_for(host: &str, disk_token: Option<&str>) -> Exit {
+    if !is_openai_host(host) {
+        return Exit::Direct;
+    }
+    let node = disk_token.and_then(email_from_jwt).and_then(|email| {
+        ACCOUNT_BINDINGS.lock().ok().and_then(|g| g.by_email.get(&email).cloned()).flatten()
+    });
+    node.map_or(Exit::Direct, |node| Exit::node(&node))
+}
+
+/// codex sends inference to Switcher via `openai_base_url`, but workspace checks, token
+/// refresh and analytics go straight to OpenAI. `~/.codex/.env` points those here.
+pub async fn serve_codex_exit_proxy() {
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", CODEX_EXIT_PORT)).await {
+        Ok(listener) => listener,
+        Err(e) => return eprintln!("[CodexExit] 绑定端口 {CODEX_EXIT_PORT} 失败: {e}"),
+    };
+    println!("[CodexExit] 出口代理已启动 127.0.0.1:{CODEX_EXIT_PORT}");
+    loop {
+        match listener.accept().await {
+            Ok((client, _)) => {
+                tokio::spawn(serve_connect(client, |host| {
+                    let auth = crate::account::AccountStore::read_codex_auth().ok();
+                    let token = auth
+                        .as_ref()
+                        .and_then(crate::account::AccountStore::extract_access_token);
+                    codex_exit_for(host, token.as_deref())
+                }));
+            }
+            Err(e) => {
+                eprintln!("[CodexExit] accept 失败: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+async fn serve_connect(mut client: TcpStream, exit_for: impl Fn(&str) -> Exit) {
+    const MAX_HEAD: usize = 16 * 1024;
+    let mut head = Vec::new();
+    // Byte-wise so nothing after the blank line is consumed before the tunnel starts.
+    while !head.ends_with(b"\r\n\r\n") {
+        match client.read_u8().await {
+            Ok(byte) if head.len() < MAX_HEAD => head.push(byte),
+            _ => return,
+        }
+    }
+    let Some((host, port)) = parse_connect_target(&head) else {
+        let _ = client
+            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return;
+    };
+    let upstream = match exit_for(&host) {
+        Exit::Socks(socks) => connect_via_socks5(socks, &host, port).await,
+        Exit::Direct => TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string()),
+        Exit::Blocked(reason) => Err(reason),
+    };
+    match upstream {
+        Ok(mut upstream) => {
+            if client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .is_ok()
+            {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            }
+        }
+        Err(e) => {
+            eprintln!("[NodeBridge] {host}:{port} 连接失败: {e}");
+            let _ = client
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    }
+}
+
+fn parse_connect_target(head: &[u8]) -> Option<(String, u16)> {
+    let line = std::str::from_utf8(head).ok()?.lines().next()?;
+    let mut parts = line.split(' ');
+    if parts.next()? != "CONNECT" {
+        return None;
+    }
+    let (host, port) = parts.next()?.rsplit_once(':')?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    (!host.is_empty()).then_some((host.to_string(), port.parse().ok()?))
+}
+
+/// Exit IP as seen by chatgpt.com through an HTTP proxy on loopback.
+pub async fn exit_ip_via_http_proxy(proxy_port: u16) -> Result<String, String> {
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{proxy_port}"))
+        .map_err(|e| e.to_string())?;
+    let trace = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?
+        .get("https://chatgpt.com/cdn-cgi/trace")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .text()
+        .await
+        .map_err(|e| e.to_string())?;
+    let field = |key: &str| trace.lines().find_map(|l| l.strip_prefix(key));
+    let ip = field("ip=").ok_or("出口探测响应里没有 IP")?;
+    Ok(format!("{ip} {}", field("loc=").unwrap_or("")).trim().to_string())
+}
+
+/// The node bound to an account, or an error: for callers that must not use the default exit.
+pub fn required_node_for_account(account_id: &str) -> Result<String, String> {
+    ACCOUNT_BINDINGS
+        .lock()
+        .ok()
+        .and_then(|g| g.by_id.get(account_id).and_then(|(_, node)| node.clone()))
+        .ok_or_else(|| "该账号未绑定出口节点，已拒绝启动（避免从默认 IP 出口）".to_string())
 }
 
 #[derive(Default)]
@@ -541,6 +728,92 @@ mod tests {
         );
         assert!(!map.contains_key("archived@gmail.com"));
         let _ = fs::remove_file(cpm_path);
+    }
+
+    #[tokio::test]
+    async fn connect_bridge_tunnels_through_socks_and_never_goes_direct() {
+        // Minimal SOCKS5 node: records the requested host, then echoes the tunnel.
+        let node = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks = node.local_addr().unwrap().port();
+        let seen = tokio::spawn(async move {
+            let (mut s, _) = node.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            s.read_exact(&mut greet).await.unwrap();
+            s.write_all(&[5, 0]).await.unwrap();
+            let mut head = [0u8; 5];
+            s.read_exact(&mut head).await.unwrap();
+            let mut rest = vec![0u8; head[4] as usize + 2];
+            s.read_exact(&mut rest).await.unwrap();
+            s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            let mut ping = [0u8; 4];
+            s.read_exact(&mut ping).await.unwrap();
+            s.write_all(&ping).await.unwrap();
+            String::from_utf8(rest[..head[4] as usize].to_vec()).unwrap()
+        });
+        async fn dial(socks: Option<u16>, request: &[u8]) -> TcpStream {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (c, _) = l.accept().await.unwrap();
+                serve_connect(c, |_| socks.map_or(Exit::Blocked("no node".into()), Exit::Socks)).await;
+            });
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(request).await.unwrap();
+            c
+        }
+        async fn status(c: &mut TcpStream) -> String {
+            let mut buf = [0u8; 12];
+            c.read_exact(&mut buf).await.unwrap();
+            String::from_utf8(buf.to_vec()).unwrap()
+        }
+
+        let connect = b"CONNECT chatgpt.com:443 HTTP/1.1\r\nHost: chatgpt.com:443\r\n\r\nping";
+        let mut ok = dial(Some(socks), connect).await;
+        assert_eq!(status(&mut ok).await, "HTTP/1.1 200");
+        let mut tail = String::new();
+        ok.read_to_string(&mut tail).await.unwrap();
+        assert!(tail.ends_with("\r\n\r\nping"));
+        assert_eq!(seen.await.unwrap(), "chatgpt.com");
+
+        // Node missing or down: an error, not a direct connection.
+        assert_eq!(status(&mut dial(None, connect).await).await, "HTTP/1.1 502");
+        assert_eq!(status(&mut dial(Some(socks), connect).await).await, "HTTP/1.1 502");
+        let plain = b"GET http://chatgpt.com/ HTTP/1.1\r\n\r\n";
+        assert_eq!(status(&mut dial(Some(socks), plain).await).await, "HTTP/1.1 405");
+    }
+
+    #[test]
+    fn everyday_codex_uses_the_logged_in_accounts_node_for_openai_only() {
+        use base64::Engine as _;
+        let jwt = |email: &str| {
+            let payload = serde_json::json!({"https://api.openai.com/profile": {"email": email}});
+            format!("e.{}.s", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string()))
+        };
+        {
+            // Unique keys: the registry is process-global and shared with other tests.
+            let mut g = ACCOUNT_BINDINGS.lock().unwrap();
+            g.by_email.insert("exit-bound@x.com".into(), Some("no-such-node".into()));
+            g.by_email.insert("exit-unbound@x.com".into(), None);
+        }
+        let bound = jwt("exit-bound@x.com");
+        for host in ["chatgpt.com", "ab.chatgpt.com", "auth.openai.com", "CHATGPT.COM."] {
+            assert!(matches!(codex_exit_for(host, Some(&bound)), Exit::Blocked(_)), "{host}");
+        }
+        for host in ["github.com", "notchatgpt.com", "chatgpt.com.evil.net"] {
+            assert!(matches!(codex_exit_for(host, Some(&bound)), Exit::Direct), "{host}");
+        }
+        assert!(matches!(codex_exit_for("chatgpt.com", Some(&jwt("exit-unbound@x.com"))), Exit::Direct));
+        assert!(matches!(codex_exit_for("chatgpt.com", None), Exit::Direct));
+    }
+
+    /// `NODE_BRIDGE_NODES=a,b cargo test live_bridge -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "live: needs running local nodes"]
+    async fn live_bridge_exits_through_each_node() {
+        for node in std::env::var("NODE_BRIDGE_NODES").unwrap().split(',') {
+            let port = http_connect_bridge(node).await.unwrap();
+            println!("{node} -> {:?}", exit_ip_via_http_proxy(port).await);
+        }
     }
 
     #[test]

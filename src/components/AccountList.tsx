@@ -1758,7 +1758,7 @@ export function AccountList({
                                                 className="wakeup-btn"
                                                 onClick={() => handleLaunchCodex(acc.id, acc.name)}
                                                 disabled={launchingIds.has(acc.id)}
-                                                title='用该账号开一个真 codex 终端（隔离 + 直连），可发一句"你好"触发 referral 兑现'
+                                                title='用该账号开一个真 codex 终端（隔离 + 走账号绑定的出口节点，节点不通则不启动），可发一句"你好"触发 referral 兑现'
                                             >
                                                 {launchingIds.has(acc.id) ? '启动中…' : '🚀 启动 codex'}
                                             </button>

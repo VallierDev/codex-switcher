@@ -102,9 +102,9 @@ fn request(
     account_id: Option<&str>,
     method: reqwest::Method,
     path: &str,
-) -> reqwest::RequestBuilder {
-    let client = crate::proxy_nodes::http_client_for_token(token, None)
-        .unwrap_or_else(|_| crate::usage::usage_client().clone());
+) -> Result<reqwest::RequestBuilder, String> {
+    // Never substitute the default client: that would send this account from the default IP.
+    let client = crate::proxy_nodes::http_client_for_token(token, None)?;
     let mut req = client
         .request(
             method,
@@ -121,7 +121,7 @@ fn request(
     if let Some(id) = account_id {
         req = req.header("ChatGPT-Account-Id", id);
     }
-    req
+    Ok(req)
 }
 
 async fn response(req: reqwest::RequestBuilder, sending: bool) -> Result<Value, String> {
@@ -150,7 +150,7 @@ async fn response(req: reqwest::RequestBuilder, sending: bool) -> Result<Value, 
 pub async fn eligibility(token: &str, aid: Option<&str>, program: &str) -> Result<Value, String> {
     let ctx = context(program)?;
     let data = response(
-        request(token, aid, reqwest::Method::GET, "/eligibility").query(&[
+        request(token, aid, reqwest::Method::GET, "/eligibility")?.query(&[
             ("program_id", ctx["program_id"].as_str().unwrap()),
             ("entrypoint", "persistent"),
         ]),
@@ -167,7 +167,7 @@ pub async fn tracking(
     cursor: Option<&str>,
 ) -> Result<Value, String> {
     context(program)?;
-    let mut req = request(token, aid, reqwest::Method::GET, "/tracking").query(&[
+    let mut req = request(token, aid, reqwest::Method::GET, "/tracking")?.query(&[
         ("program_id", program),
         ("period", "past_90_days"),
         ("limit", "100"),
@@ -239,7 +239,7 @@ pub async fn send(
     let body = send_body(program, emails, &offer, &expected)?;
     // Never retry a POST or fall back to the old referral_key campaign.
     let data = response(
-        request(token, aid, reqwest::Method::POST, "").json(&body),
+        request(token, aid, reqwest::Method::POST, "")?.json(&body),
         true,
     )
     .await?;
@@ -256,6 +256,7 @@ mod tests {
     fn invitation_requests_use_desktop_product_context() {
         for method in [reqwest::Method::GET, reqwest::Method::POST] {
             let req = request("test-token", Some("test-account"), method, "/eligibility")
+                .unwrap()
                 .build()
                 .unwrap();
             assert_eq!(req.headers()["originator"], "Codex Desktop");
