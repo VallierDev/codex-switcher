@@ -87,6 +87,20 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
     const [copyingLink, setCopyingLink] = useState(false);
     const [linkCopyError, setLinkCopyError] = useState<string | null>(null);
     const linkGeneration = useRef(0);
+    // OAuth 授权时预选独立出口节点、生图优先级与切号开关
+    const [proxyNodes, setProxyNodes] = useState<{ name: string; port: number; group: string }[]>([]);
+    const [oauthProxyNode, setOauthProxyNode] = useState<string>('');
+    const [oauthImagePriority, setOauthImagePriority] = useState<number>(0);
+    const [oauthTextRotation, setOauthTextRotation] = useState<boolean>(false);
+    const [oauthImageRotation, setOauthImageRotation] = useState<boolean>(false);
+    const oauthProxyNodeRef = useRef<string>('');
+    const oauthImagePriorityRef = useRef<number>(0);
+    const oauthTextRotationRef = useRef<boolean>(false);
+    const oauthImageRotationRef = useRef<boolean>(false);
+    useEffect(() => { oauthProxyNodeRef.current = oauthProxyNode; }, [oauthProxyNode]);
+    useEffect(() => { oauthImagePriorityRef.current = oauthImagePriority; }, [oauthImagePriority]);
+    useEffect(() => { oauthTextRotationRef.current = oauthTextRotation; }, [oauthTextRotation]);
+    useEffect(() => { oauthImageRotationRef.current = oauthImageRotation; }, [oauthImageRotation]);
 
     useEffect(() => {
         if (!isOpen) {
@@ -95,8 +109,17 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
             setCopyingLink(false);
             setLinkCopyError(null);
             setLoading(false);
+            setOauthProxyNode('');
+            setOauthImagePriority(0);
+            setOauthTextRotation(false);
+            setOauthImageRotation(false);
+            return () => { linkGeneration.current++; };
         }
-        return () => { linkGeneration.current++; };
+        let alive = true;
+        invoke<{ name: string; port: number; group: string }[]>('list_proxy_nodes')
+            .then(list => { if (alive) setProxyNodes(list || []); })
+            .catch(() => {});
+        return () => { alive = false; linkGeneration.current++; };
     }, [isOpen]);
     // 批量导入
     const [bulkBusy, setBulkBusy] = useState(false);
@@ -222,7 +245,12 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
             const code = event.payload;
             setOauthStatus('已获取授权码，正在交换令牌...');
             try {
-                await finalizeOAuthLogin(code);
+                await finalizeOAuthLogin(code, {
+                    proxyNode: oauthProxyNodeRef.current || null,
+                    imagePriority: oauthImagePriorityRef.current,
+                    textAutoSwitchEnabled: oauthTextRotationRef.current,
+                    imageAutoSwitchEnabled: oauthImageRotationRef.current,
+                });
                 setOauthStatus('授权成功！账号已添加。');
                 setLoading(false);
                 // 延迟关闭模态框，让用户看到成功提示
@@ -314,6 +342,31 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
             // 启动 OAuth 后端任务，后端会处理打开浏览器和启动监听
             await startOAuthLogin();
             setOauthStatus('请在打开的浏览器窗口中完成 OpenAI 授权...');
+        } catch (err) {
+            setError(String(err));
+            setOauthStatus('');
+            setLoading(false);
+        }
+    };
+
+    // 使用选定的独立出口节点启动全新零 Cookie Chrome 进行 OpenAI 授权，避免浏览器 IP / Cookie 关联
+    const handleProxiedChromeLogin = async () => {
+        if (!oauthProxyNode) {
+            setError('请先在上方选择一个出口节点');
+            return;
+        }
+        setLoading(true);
+        setError(null);
+        setAuthLink(null);
+        setLinkCopyError(null);
+        setOauthStatus(`正在通过节点 ${oauthProxyNode} 启动独立 Chrome 授权...`);
+        try {
+            const url = await startOAuthLogin(false);
+            await invoke('open_oauth_url_in_proxied_chrome', {
+                url,
+                proxyNode: oauthProxyNode,
+            });
+            setOauthStatus(`已在独立隔离 Chrome 中打开授权（出口节点：${oauthProxyNode}），登录完成后会自动回传...`);
         } catch (err) {
             setError(String(err));
             setOauthStatus('');
@@ -928,13 +981,127 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
                                 直接通过 OpenAI 官方渠道登录。支持令牌自动续期，多账号切换更稳定，无需再手动更新 `auth.json`。
                             </p>
 
+                            <div
+                                style={{
+                                    display: 'grid',
+                                    gridTemplateColumns: '1fr 1fr',
+                                    gap: 10,
+                                    width: '100%',
+                                    marginBottom: 14,
+                                    padding: '10px 12px',
+                                    borderRadius: 8,
+                                    background: 'rgba(255, 255, 255, 0.03)',
+                                    border: '1px solid var(--border-color, rgba(255,255,255,0.1))',
+                                    textAlign: 'left',
+                                }}
+                            >
+                                <div className="form-group" style={{ marginBottom: 0 }}>
+                                    <label htmlFor="oauth-proxy-node" style={{ fontSize: 12, marginBottom: 4 }}>
+                                        出口节点（换码即走此节点）
+                                    </label>
+                                    <select
+                                        id="oauth-proxy-node"
+                                        value={oauthProxyNode}
+                                        onChange={e => setOauthProxyNode(e.target.value)}
+                                        style={{ width: '100%', fontSize: 12 }}
+                                    >
+                                        <option value="">默认（Clash Verge · ChatGPT）</option>
+                                        {proxyNodes.some(n => n.group === 'annual250') && (
+                                            <optgroup label="250 年费节点">
+                                                {proxyNodes
+                                                    .filter(n => n.group === 'annual250')
+                                                    .map(n => (
+                                                        <option key={n.name} value={n.name}>
+                                                            {n.name} · :{n.port}
+                                                        </option>
+                                                    ))}
+                                            </optgroup>
+                                        )}
+                                        {proxyNodes.some(n => n.group !== 'annual250') && (
+                                            <optgroup label="CPM / 节点表">
+                                                {proxyNodes
+                                                    .filter(n => n.group !== 'annual250')
+                                                    .map(n => (
+                                                        <option key={n.name} value={n.name}>
+                                                            {n.name} · :{n.port}
+                                                        </option>
+                                                    ))}
+                                            </optgroup>
+                                        )}
+                                    </select>
+                                </div>
+                                <div className="form-group" style={{ marginBottom: 0 }}>
+                                    <label htmlFor="oauth-image-priority" style={{ fontSize: 12, marginBottom: 4 }}>
+                                        生图优先级
+                                    </label>
+                                    <select
+                                        id="oauth-image-priority"
+                                        value={oauthImagePriority}
+                                        onChange={e => {
+                                            const next = Number(e.target.value);
+                                            setOauthImagePriority(next);
+                                            if (next > 0) setOauthImageRotation(true);
+                                        }}
+                                        style={{ width: '100%', fontSize: 12 }}
+                                    >
+                                        <option value={0}>普通（默认，全池均衡）</option>
+                                        <option value={10}>🔥 优先燃尽（高风险/一次性号先跑）</option>
+                                        <option value={20}>⚡ 最高优先（最先燃尽）</option>
+                                        <option value={-10}>🌙 备用（其他号忙或受限时再用）</option>
+                                    </select>
+                                </div>
+                                <div
+                                    style={{
+                                        gridColumn: '1 / -1',
+                                        display: 'flex',
+                                        gap: 18,
+                                        alignItems: 'center',
+                                        paddingTop: 2,
+                                        fontSize: 12.5,
+                                        color: 'var(--text-secondary)',
+                                    }}
+                                >
+                                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                                        <input
+                                            type="checkbox"
+                                            checked={oauthTextRotation}
+                                            onChange={e => setOauthTextRotation(e.target.checked)}
+                                        />
+                                        常规切号
+                                    </label>
+                                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                                        <input
+                                            type="checkbox"
+                                            checked={oauthImageRotation}
+                                            onChange={e => setOauthImageRotation(e.target.checked)}
+                                        />
+                                        生图切号
+                                    </label>
+                                </div>
+                            </div>
+
                             <button
                                 className="btn btn-primary btn-full"
                                 style={{ padding: '14px' }}
+                                onClick={handleProxiedChromeLogin}
+                                disabled={loading || !oauthProxyNode}
+                                type="button"
+                                title={oauthProxyNode
+                                    ? `启动全新零 Cookie 隔离 Chrome（走节点 ${oauthProxyNode}）完成授权，避免与已有账号 IP/Cookie 关联`
+                                    : '请先在上方选择一个出口节点，即可用该节点打开独立隔离 Chrome 授权'}
+                            >
+                                {oauthProxyNode
+                                    ? `🌐 用 ${oauthProxyNode} 打开独立 Chrome 授权`
+                                    : '🌐 用指定节点打开独立 Chrome 授权（先选节点）'}
+                            </button>
+
+                            <button
+                                className="btn btn-ghost btn-full"
+                                style={{ marginTop: '8px' }}
                                 onClick={handleOpenAILogin}
                                 disabled={loading}
                             >
-                                {authLink ? '等待浏览器授权…' : loading && oauthStatus ? '处理中...' : '立即登录 OpenAI'}
+                                {authLink ? '等待浏览器授权…' : loading && oauthStatus ? '处理中...' : '使用默认浏览器登录 OpenAI'}
                             </button>
 
                             <button

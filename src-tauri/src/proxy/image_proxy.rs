@@ -62,6 +62,89 @@ pub(super) struct ImageLimits {
     in_flight: BTreeMap<String, usize>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct QuotaResetHint {
+    weekly_reset_at: Option<i64>,
+    weekly_left: f64,
+    updated_at: i64,
+    is_weekly_only_pro: bool,
+}
+
+impl ImageLimits {
+    pub(super) fn clear_account(&mut self, id: &str) -> bool {
+        let removed_blk = self.accounts.remove(id).is_some();
+        let removed_usg = self.usage.remove(id).is_some();
+        let removed_cd = self.proxy_cooldowns.remove(id).is_some();
+        let removed_fail = self.recent_failures.remove(id).is_some();
+        removed_blk || removed_usg || removed_cd || removed_fail
+    }
+
+    /// Auto-clear stale weekly image cooldowns when official `/wham/usage` (`cached_quota`)
+    /// confirms the account's weekly window has been reset (e.g. via reset credit card or
+    /// global reset) and now has >= 50% remaining. Never touches 24h dedicated `imagegen` blocks.
+    pub(super) fn reconcile_quota_resets(
+        &mut self,
+        hints: &BTreeMap<String, QuotaResetHint>,
+        now: i64,
+    ) -> usize {
+        let mut to_clear = Vec::new();
+        for (id, hint) in hints {
+            let Some(block) = self.accounts.get(id) else {
+                continue;
+            };
+            if block.resets_at <= now {
+                continue;
+            }
+            let is_weekly_block = block.limit_window_minutes.is_some_and(|m| m >= 3 * 24 * 60)
+                || (hint.is_weekly_only_pro && block.limit_window_minutes.is_none());
+            if !is_weekly_block || hint.weekly_left < 50.0 {
+                continue;
+            }
+            let reset_moved_forward = hint
+                .weekly_reset_at
+                .is_some_and(|r| r > block.resets_at + SAME_WINDOW_RESET_SLACK_SECS);
+            let observed_at = self.usage.get(id).map(|u| u.observed_at);
+            let refreshed_after_block = observed_at.is_some_and(|obs| hint.updated_at > obs + 30);
+            if reset_moved_forward || refreshed_after_block {
+                to_clear.push((id.clone(), hint.weekly_left));
+            }
+        }
+        let count = to_clear.len();
+        for (id, left) in to_clear {
+            self.clear_account(&id);
+            println!(
+                "[ImageQuota] 检测到账号 {} 周期已重置（周限额剩余 {:.0}%），自动清除旧生图冷却锁",
+                id, left
+            );
+        }
+        count
+    }
+}
+
+fn quota_reset_hint_for(account: &crate::account::Account) -> Option<QuotaResetHint> {
+    let q = account.cached_quota.as_ref()?;
+    let updated_at = q.updated_at.timestamp();
+    if let Some(reset_at) = q.weekly_reset_at {
+        return Some(QuotaResetHint {
+            weekly_reset_at: Some(reset_at),
+            weekly_left: q.weekly_left,
+            updated_at,
+            is_weekly_only_pro: false,
+        });
+    }
+    let is_weekly_only_pro = q.primary_window_seconds.is_some_and(|s| s >= 3 * 86400)
+        || q.five_hour_label.contains("周");
+    if is_weekly_only_pro {
+        return Some(QuotaResetHint {
+            weekly_reset_at: q.five_hour_reset_at,
+            weekly_left: q.five_hour_left,
+            updated_at,
+            is_weekly_only_pro: true,
+        });
+    }
+    None
+}
+
 const PROXY_CONNECT_COOLDOWN_SECS: i64 = 300;
 const FORBIDDEN_COOLDOWN_SECS: i64 = 1800;
 /// Soft per-account concurrency before spilling burst traffic to other healthy accounts
@@ -79,10 +162,7 @@ struct ImageInFlightGuard<'a> {
 }
 
 impl<'a> ImageInFlightGuard<'a> {
-    fn acquire(limits: &'a Mutex<ImageLimits>, id: &str) -> Self {
-        if let Ok(mut guard) = limits.lock() {
-            *guard.in_flight.entry(id.to_string()).or_insert(0) += 1;
-        }
+    fn from_acquired(limits: &'a Mutex<ImageLimits>, id: &str) -> Self {
         Self {
             limits,
             id: id.to_string(),
@@ -143,7 +223,7 @@ fn image_usage_from_headers(headers: &reqwest::header::HeaderMap, now: i64) -> O
 }
 
 impl ImageLimits {
-    fn path() -> PathBuf {
+    pub(super) fn path() -> PathBuf {
         AccountStore::config_path().with_file_name("image-limits.json")
     }
 
@@ -165,7 +245,7 @@ impl ImageLimits {
         }
     }
 
-    fn save_to(&self, path: &Path) -> Result<(), String> {
+    pub(super) fn save_to(&self, path: &Path) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         let temporary = path.with_extension("json.tmp");
         std::fs::write(&temporary, bytes).map_err(|e| e.to_string())?;
@@ -445,67 +525,69 @@ impl ImageLimits {
         })
     }
 
-    /// Pool priority tier:
-    /// 0 = 24h dedicated image pool (`window_minutes >= 1200`), use-it-or-lose-it without touching text quota
-    /// 1 = unknown window (never observed yet; probe once to classify)
-    /// 2 = 5h shared pool (`window_minutes <= 360`), consumes 5h/weekly text quota so use last
-    fn pool_tier(&self, id: &str) -> u8 {
-        let win = self
-            .usage
-            .get(id)
-            .and_then(|u| u.window_minutes)
-            .or_else(|| self.accounts.get(id).and_then(|q| q.limit_window_minutes));
-        match win {
-            Some(m) if m >= 1200 => 0,
-            Some(m) if m > 0 && m <= 360 => 2,
-            _ => 1,
-        }
-    }
-
-    /// Within the 24h dedicated pool (tier 0), drain the window expiring soonest (`reset_at > now`)
-    /// first so quota about to reset isn't wasted. Unstarted/already-reset 24h windows sort after
-    /// active ones (`i64::MAX`) and still ahead of the 5h shared pool.
-    fn expiry_priority(&self, id: &str, tier: u8, now: i64) -> i64 {
-        if tier != 0 {
-            return 0;
-        }
-        self.usage
-            .get(id)
-            .and_then(|u| u.reset_at)
-            .filter(|t| *t > now)
-            .unwrap_or(i64::MAX)
+    /// True when an account has an active window (24h dedicated or 5h shared)
+    /// expiring within `EXPIRING_SOON_SECS`, so remaining quota should be drained
+    /// before it resets and goes to waste.
+    fn expiring_soon_reset_at(&self, id: &str, now: i64) -> Option<i64> {
+        let reset = self.usage.get(id).and_then(|u| u.reset_at)?;
+        (reset > now && reset - now <= EXPIRING_SOON_SECS).then_some(reset)
     }
 
     /// Lower key = preferred for the next image request:
     /// 1) fewer consecutive recent failures (broken/403/timeout accounts never starve healthy ones)
-    /// 2) not yet at soft concurrency cap (0 = has headroom, 1 = saturated -> spill burst to idle accounts for speed)
-    /// 3) pool tier: 24h dedicated (0) -> unknown (1) -> 5h shared (2)
-    /// 4) within 24h dedicated: soonest expiring active window (`reset_at`) first
-    /// 5) lower fresh used_percent (tenths of a percent)
-    /// 6) fewer confirmed images in the last 24h (handles lagging headers)
-    /// 7) least recently dispatched (spreads concurrent bursts round-robin)
-    fn balance_key(&self, id: &str, now: i64) -> (u32, u8, u8, i64, u32, usize, u64) {
+    /// 2) not yet at soft concurrency cap (0 = has headroom, 1 = saturated -> spill burst to idle accounts)
+    /// 3) higher `image_priority` first (e.g. +10 burn-first disposable Plus -> 0 normal -> -10 backup)
+    /// 4) expiring soon (0 = active 24h/5h window resets within 2h -> drain before reset, 1 = normal)
+    /// 5) among expiring-soon: soonest `reset_at` first
+    /// 6) lower relative concurrency load (`in_flight * 1000 / soft_cap`): spreads work across all idle
+    ///    accounts (24h, Pro weekly, and 5h shared alike) and naturally gives Pro a 5:3 share vs Team/Plus
+    /// 7) lower fresh `used_percent` (tenths of a percent) so fresher accounts catch up
+    /// 8) fewer confirmed images in the last 24h (handles accounts without usage headers)
+    /// 9) least recently dispatched (round-robin tie-breaker)
+    fn balance_key_with_limits(
+        &self,
+        id: &str,
+        priority: i32,
+        max_concurrency: Option<u32>,
+        now: i64,
+    ) -> (u32, u8, i32, u8, i64, u32, u32, usize, u64) {
         let failures = self.recent_failures.get(id).copied().unwrap_or(0);
-        let tier = self.pool_tier(id);
-        let expiry = self.expiry_priority(id, tier, now);
+        let expiring_reset = self.expiring_soon_reset_at(id, now);
+        let expiring_soon = u8::from(expiring_reset.is_none());
+        let expiring_order = expiring_reset.unwrap_or(0);
         let in_flight = self.in_flight.get(id).copied().unwrap_or(0);
         let is_pro = self
             .samples
             .get(id)
             .and_then(|s| s.last())
             .is_some_and(|s| s.plan.eq_ignore_ascii_case("pro"));
-        let soft_cap = if is_pro {
+        let mut soft_cap = if is_pro || priority > 0 {
             PRO_SOFT_CONCURRENCY
-        } else if tier == 0 && expiry != i64::MAX && expiry - now <= EXPIRING_SOON_SECS {
+        } else if expiring_reset.is_some() {
             EXPIRING_SOON_SOFT_CONCURRENCY
         } else {
             SOFT_CONCURRENCY_PER_ACCOUNT
         };
+        if let Some(cap) = max_concurrency.filter(|&v| v > 0) {
+            soft_cap = soft_cap.min(cap as usize);
+        }
         let saturated = u8::from(in_flight >= soft_cap);
+        let priority_rank = priority.saturating_neg();
+        let load_permille = (in_flight.saturating_mul(1000) / soft_cap.max(1)) as u32;
         let used_tenths = (self.fresh_used_percent(id, now).clamp(0.0, 100.0) * 10.0).round() as u32;
         let generated = self.generated_24h(id, now);
         let last_seq = self.last_dispatched.get(id).copied().unwrap_or(0);
-        (failures, saturated, tier, expiry, used_tenths, generated, last_seq)
+        (
+            failures,
+            saturated,
+            priority_rank,
+            expiring_soon,
+            expiring_order,
+            load_permille,
+            used_tenths,
+            generated,
+            last_seq,
+        )
     }
 
     fn mark_dispatched(&mut self, id: &str) {
@@ -569,6 +651,34 @@ async fn successful_response(
     );
     let now = Utc::now().timestamp();
     let usage = image_usage_from_headers(&headers, now);
+    // Keep weekly cached_quota fresh from shared-pool headers so per-account `min_weekly_left_pct`
+    // reserves stop immediately at the threshold instead of waiting for background polling.
+    let is_imagegen_limit = headers
+        .get("x-codex-active-limit")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("imagegen"));
+    if !is_imagegen_limit {
+        let sec_used = header_f64(&headers, "x-codex-secondary-used-percent");
+        let pri_used = header_f64(&headers, "x-codex-primary-used-percent");
+        let pri_win_mins = header_i64(&headers, "x-codex-primary-window-minutes").unwrap_or(0);
+        if sec_used.is_some() || (pri_used.is_some() && pri_win_mins >= 3 * 24 * 60) {
+            if let Ok(mut store) = state.store.lock() {
+                if let Some(q) = store
+                    .accounts
+                    .get_mut(id)
+                    .and_then(|a| a.cached_quota.as_mut())
+                {
+                    if let Some(u) = sec_used {
+                        q.weekly_left = (100.0 - u).clamp(0.0, 100.0);
+                    } else if let Some(u) = pri_used {
+                        if pri_win_mins >= 3 * 24 * 60 {
+                            q.five_hour_left = (100.0 - u).clamp(0.0, 100.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let plan = account_plan(state, id);
     if let Ok(mut limits) = state.image_limits.lock() {
         limits.record_success(id, count, now);
@@ -723,6 +833,7 @@ pub(super) fn uses_chatgpt_pool(
 /// Auth/workspace flags remain authoritative, but text-window percentages are
 /// deliberately not used: a generic image 429 may have zeroed that cache before upgrade.
 fn candidates(store: &AccountStore, hard: Option<&str>) -> Vec<String> {
+    let now = Utc::now().timestamp();
     let mut accounts: Vec<_> = store
         .accounts
         .values()
@@ -737,6 +848,7 @@ fn candidates(store: &AccountStore, hard: Option<&str>) -> Vec<String> {
                 && !a.is_banned
                 && !a.is_logged_out
                 && !a.is_token_invalid
+                && !a.weekly_reserve_reached(now)
                 && !a
                     .cached_quota
                     .as_ref()
@@ -765,16 +877,58 @@ fn select(
     select_balanced(limits, ids, tried, now)
 }
 
+#[cfg(test)]
 fn select_balanced(
     limits: &ImageLimits,
     ids: &[String],
     tried: &HashSet<String>,
     now: i64,
 ) -> Option<String> {
+    select_balanced_with_limits(limits, ids, &BTreeMap::new(), &BTreeMap::new(), tried, now)
+}
+
+#[cfg(test)]
+fn select_balanced_with_priorities(
+    limits: &ImageLimits,
+    ids: &[String],
+    priorities: &BTreeMap<String, i32>,
+    tried: &HashSet<String>,
+    now: i64,
+) -> Option<String> {
+    select_balanced_with_limits(limits, ids, priorities, &BTreeMap::new(), tried, now)
+}
+
+fn is_at_hard_concurrency_cap(
+    limits: &ImageLimits,
+    id: &str,
+    max_concurrencies: &BTreeMap<String, Option<u32>>,
+) -> bool {
+    let Some(cap) = max_concurrencies.get(id).copied().flatten().filter(|&v| v > 0) else {
+        return false;
+    };
+    limits.in_flight.get(id).copied().unwrap_or(0) >= cap as usize
+}
+
+fn select_balanced_with_limits(
+    limits: &ImageLimits,
+    ids: &[String],
+    priorities: &BTreeMap<String, i32>,
+    max_concurrencies: &BTreeMap<String, Option<u32>>,
+    tried: &HashSet<String>,
+    now: i64,
+) -> Option<String> {
     ids.iter()
         .enumerate()
-        .filter(|(_, id)| !tried.contains(*id) && limits.blocked_until(id, now).is_none())
-        .min_by_key(|(idx, id)| (limits.balance_key(id, now), *idx))
+        .filter(|(_, id)| {
+            !tried.contains(*id)
+                && limits.blocked_until(id, now).is_none()
+                && !is_at_hard_concurrency_cap(limits, id, max_concurrencies)
+        })
+        .min_by_key(|(idx, id)| {
+            let prio = priorities.get(*id).copied().unwrap_or(0);
+            let max_c = max_concurrencies.get(*id).copied().flatten();
+            (limits.balance_key_with_limits(id, prio, max_c, now), *idx)
+        })
         .map(|(_, id)| id.clone())
 }
 
@@ -894,8 +1048,42 @@ pub(super) async fn handle(
         };
     }
     let hard = resolve_hard_route(state, body, headers).map(|(_, id)| id);
-    let ids = match state.store.lock() {
-        Ok(store) => candidates(&store, hard.as_deref()),
+    let (ids, priorities, max_concurrencies, quota_hints) = match state.store.lock() {
+        Ok(store) => {
+            let ids = candidates(&store, hard.as_deref());
+            let priorities: BTreeMap<String, i32> = ids
+                .iter()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        store.accounts.get(id).map_or(0, |a| a.image_priority),
+                    )
+                })
+                .collect();
+            let max_concurrencies: BTreeMap<String, Option<u32>> = ids
+                .iter()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        store
+                            .accounts
+                            .get(id)
+                            .and_then(|a| a.image_max_concurrency),
+                    )
+                })
+                .collect();
+            let quota_hints: BTreeMap<String, QuotaResetHint> = ids
+                .iter()
+                .filter_map(|id| {
+                    store
+                        .accounts
+                        .get(id)
+                        .and_then(quota_reset_hint_for)
+                        .map(|h| (id.clone(), h))
+                })
+                .collect();
+            (ids, priorities, max_concurrencies, quota_hints)
+        }
         Err(_) => return error_response(StatusCode::SERVICE_UNAVAILABLE, "账号锁不可用"),
     };
     if ids.is_empty() {
@@ -910,19 +1098,46 @@ pub(super) async fn handle(
     let request_id = uuid::Uuid::new_v4().to_string();
     let mut last_auth_error = None;
     let mut last_connect_error = None;
+    let mut concurrency_wait_ms: u64 = 0;
+    const MAX_CONCURRENCY_WAIT_MS: u64 = 60_000;
+    let mut reconciled = false;
     loop {
-        let next_id = match state.image_limits.lock() {
+        let (next_id, wait_for_cap) = match state.image_limits.lock() {
             Ok(mut limits) => {
                 let now = Utc::now().timestamp();
-                if let Some(id) = select_balanced(&limits, &ids, &tried, now) {
+                if !reconciled {
+                    reconciled = true;
+                    if limits.reconcile_quota_resets(&quota_hints, now) > 0 {
+                        let _ = limits.save_to(&ImageLimits::path());
+                    }
+                }
+                if let Some(id) = select_balanced_with_limits(
+                    &limits,
+                    &ids,
+                    &priorities,
+                    &max_concurrencies,
+                    &tried,
+                    now,
+                ) {
                     limits.mark_dispatched(&id);
-                    Some(id)
+                    *limits.in_flight.entry(id.clone()).or_insert(0) += 1;
+                    (Some(id), false)
                 } else {
-                    None
+                    let has_capped = ids.iter().any(|id| {
+                        !tried.contains(id)
+                            && limits.blocked_until(id, now).is_none()
+                            && is_at_hard_concurrency_cap(&limits, id, &max_concurrencies)
+                    });
+                    (None, has_capped)
                 }
             }
             Err(_) => return error_response(StatusCode::SERVICE_UNAVAILABLE, "生图限额锁不可用"),
         };
+        if next_id.is_none() && wait_for_cap && concurrency_wait_ms < MAX_CONCURRENCY_WAIT_MS {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            concurrency_wait_ms += 300;
+            continue;
+        }
         let Some(id) = next_id else {
             if let Some(err_resp) = last_connect_error {
                 return err_resp;
@@ -962,7 +1177,7 @@ pub(super) async fn handle(
             };
         };
         tried.insert(id.clone());
-        let _in_flight_guard = ImageInFlightGuard::acquire(&state.image_limits, &id);
+        let _in_flight_guard = ImageInFlightGuard::from_acquired(&state.image_limits, &id);
         let access_token = match token(state, &id, false).await {
             Ok(token) => token,
             Err(_) => {
@@ -1898,8 +2113,8 @@ mod tests {
             Some("c")
         );
 
-        // 4) Expired usage window resets effective used_percent to 0% (for 5h shared pool,
-        //    where expiry isn't prioritized, lowest used_percent wins immediately).
+        // 4) Expired usage window resets effective used_percent to 0% (among non-expiring
+        //    windows, lowest used_percent wins immediately).
         let obs_5h = |used: f64, reset: i64| ImageUsage {
             used_percent: used,
             reset_at: Some(reset),
@@ -1907,9 +2122,9 @@ mod tests {
             observed_at: now,
         };
         limits.observe_usage("a", obs_5h(80.0, now - 10), 0, "team");
-        limits.observe_usage("b", obs_5h(12.0, now + 3600), 0, "team");
-        limits.observe_usage("c", obs_5h(12.0, now + 3600), 0, "team");
-        limits.observe_usage("anchor", obs_5h(15.0, now + 3600), 0, "team");
+        limits.observe_usage("b", obs_5h(12.0, now + 10_800), 0, "team");
+        limits.observe_usage("c", obs_5h(12.0, now + 10_800), 0, "team");
+        limits.observe_usage("anchor", obs_5h(15.0, now + 10_800), 0, "team");
         assert_eq!(
             select_balanced(&limits, &ids, &HashSet::new(), now).as_deref(),
             Some("a")
@@ -1917,7 +2132,7 @@ mod tests {
     }
 
     #[test]
-    fn select_prioritizes_24h_soonest_expiring_before_5h_shared_pool() {
+    fn select_shares_all_pools_and_prioritizes_expiring_soon_windows() {
         let now = 2_000_000;
         let mut limits = ImageLimits::default();
         let ids: Vec<String> = vec![
@@ -1926,16 +2141,16 @@ mod tests {
             "ded_soon".into(),
             "ded_fresh".into(),
         ];
-        // 5h shared pool has 0% used, 0 images — must still wait behind all 24h dedicated accounts.
+        // 5h shared pool expiring in 30m (within 2h) -> gets expiring-soon priority!
         limits.observe_usage(
             "shared_5h",
             ImageUsage {
-                used_percent: 0.0,
+                used_percent: 20.0,
                 reset_at: Some(now + 1800),
                 window_minutes: Some(300),
                 observed_at: now,
             },
-            0,
+            40,
             "team",
         );
         // 24h dedicated expiring later (10h) with low usage (10%).
@@ -1962,7 +2177,7 @@ mod tests {
             1500,
             "pro",
         );
-        // 24h dedicated already reset (no active expiry yet) -> after active 24h, before 5h shared.
+        // 24h dedicated already reset (no active expiry yet) -> 0% fresh usage.
         limits.observe_usage(
             "ded_fresh",
             ImageUsage {
@@ -1975,42 +2190,131 @@ mod tests {
             "team",
         );
 
+        // 1) Expiring soonest (10m) goes first.
         assert_eq!(
             select_balanced(&limits, &ids, &HashSet::new(), now).as_deref(),
             Some("ded_soon")
         );
-        // Block ded_soon -> ded_later goes next.
+        // 2) Next expiring soon (5h shared expiring in 30m) goes second so its 5h window isn't wasted.
         let mut tried = HashSet::from(["ded_soon".to_string()]);
         assert_eq!(
             select_balanced(&limits, &ids, &tried, now).as_deref(),
-            Some("ded_later")
+            Some("shared_5h")
         );
-        // Block ded_later -> ded_fresh (unstarted 24h) still beats 5h shared.
-        tried.insert("ded_later".into());
+        // 3) Among non-expiring accounts, 0% fresh beats 10% used.
+        tried.insert("shared_5h".into());
         assert_eq!(
             select_balanced(&limits, &ids, &tried, now).as_deref(),
             Some("ded_fresh")
         );
-        // Only after all 24h accounts are exhausted does 5h shared get picked.
         tried.insert("ded_fresh".into());
         assert_eq!(
             select_balanced(&limits, &ids, &tried, now).as_deref(),
-            Some("shared_5h")
+            Some("ded_later")
         );
 
-        // When the only available 24h account reaches soft concurrency, burst traffic spills
-        // over to an idle 5h shared account for speed instead of queuing behind one account.
-        let pair: Vec<String> = vec!["ded_later".into(), "shared_5h".into()];
-        limits.in_flight.insert("ded_later".into(), SOFT_CONCURRENCY_PER_ACCOUNT);
-        assert_eq!(
-            select_balanced(&limits, &pair, &HashSet::new(), now).as_deref(),
-            Some("shared_5h")
+        // 4) Non-expiring accounts spread evenly across all pools by relative concurrency load,
+        //    and Pro (soft cap 5) gets a second slot before Team (soft cap 3).
+        let mut normal = ImageLimits::default();
+        let pair: Vec<String> = vec!["pro_old".into(), "team_5h".into()];
+        normal.observe_usage(
+            "pro_old",
+            ImageUsage {
+                used_percent: 83.0,
+                reset_at: Some(now + 50_000),
+                window_minutes: Some(1440),
+                observed_at: now,
+            },
+            900,
+            "pro",
         );
-        // Once in_flight drops below soft cap, 24h dedicated resumes priority immediately.
-        limits.in_flight.insert("ded_later".into(), SOFT_CONCURRENCY_PER_ACCOUNT - 1);
+        normal.observe_usage(
+            "team_5h",
+            ImageUsage {
+                used_percent: 0.0,
+                reset_at: Some(now + 14_000),
+                window_minutes: Some(300),
+                observed_at: now,
+            },
+            0,
+            "team",
+        );
+        // At 0 in-flight, idle fresher 5h Team is picked ahead of 83% old Pro.
         assert_eq!(
-            select_balanced(&limits, &pair, &HashSet::new(), now).as_deref(),
-            Some("ded_later")
+            select_balanced(&normal, &pair, &HashSet::new(), now).as_deref(),
+            Some("team_5h")
+        );
+        // Once team_5h has 1 in-flight, idle pro_old (0 in-flight) gets the next request.
+        normal.in_flight.insert("team_5h".into(), 1);
+        assert_eq!(
+            select_balanced(&normal, &pair, &HashSet::new(), now).as_deref(),
+            Some("pro_old")
+        );
+        // Once both have 1 in-flight, Pro (1/5 = 200) beats Team (1/3 = 333) for the 3rd request.
+        normal.in_flight.insert("pro_old".into(), 1);
+        assert_eq!(
+            select_balanced(&normal, &pair, &HashSet::new(), now).as_deref(),
+            Some("pro_old")
+        );
+    }
+
+    #[test]
+    fn select_burns_high_priority_accounts_first_and_spills_when_saturated() {
+        let now = 2_000_000;
+        let mut limits = ImageLimits::default();
+        let ids: Vec<String> = vec!["backup".into(), "pro_expiring".into(), "plus_burn".into()];
+        let priorities = BTreeMap::from([
+            ("backup".to_string(), -10),
+            ("pro_expiring".to_string(), 0),
+            ("plus_burn".to_string(), 10),
+        ]);
+        // Even if Pro is expiring within 30m, a +10 burn-first Plus goes first!
+        limits.observe_usage(
+            "pro_expiring",
+            ImageUsage {
+                used_percent: 10.0,
+                reset_at: Some(now + 1800),
+                window_minutes: Some(1440),
+                observed_at: now,
+            },
+            20,
+            "pro",
+        );
+        limits.observe_usage(
+            "plus_burn",
+            ImageUsage {
+                used_percent: 40.0,
+                reset_at: Some(now + 60_000),
+                window_minutes: Some(1440),
+                observed_at: now,
+            },
+            80,
+            "plus",
+        );
+        assert_eq!(
+            select_balanced_with_priorities(&limits, &ids, &priorities, &HashSet::new(), now)
+                .as_deref(),
+            Some("plus_burn")
+        );
+        // Up to PRO_SOFT_CONCURRENCY (5) concurrent requests keep draining plus_burn.
+        limits.in_flight.insert("plus_burn".into(), PRO_SOFT_CONCURRENCY - 1);
+        assert_eq!(
+            select_balanced_with_priorities(&limits, &ids, &priorities, &HashSet::new(), now)
+                .as_deref(),
+            Some("plus_burn")
+        );
+        // Once saturated (5 in-flight), burst spills over to normal (0) before backup (-10).
+        limits.in_flight.insert("plus_burn".into(), PRO_SOFT_CONCURRENCY);
+        assert_eq!(
+            select_balanced_with_priorities(&limits, &ids, &priorities, &HashSet::new(), now)
+                .as_deref(),
+            Some("pro_expiring")
+        );
+        // Backup (-10) is only used after both +10 and 0 are tried.
+        let tried = HashSet::from(["plus_burn".to_string(), "pro_expiring".to_string()]);
+        assert_eq!(
+            select_balanced_with_priorities(&limits, &ids, &priorities, &tried, now).as_deref(),
+            Some("backup")
         );
     }
 
@@ -2161,5 +2465,188 @@ mod tests {
         let sse = b"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"ig_1\",\"type\":\"image_generation_call\",\"status\":\"completed\",\"result\":\"iVBORw0KGgo=\"}}\n\n";
         let extracted = extract_responses_image_b64(sse).unwrap();
         assert_eq!(extracted, vec!["iVBORw0KGgo="]);
+    }
+
+    #[test]
+    fn hard_concurrency_cap_prevents_overloading_account() {
+        let mut limits = ImageLimits::default();
+        let ids = vec!["ph_pro".to_string(), "team_a".to_string()];
+        let priorities = BTreeMap::new();
+        let mut caps = BTreeMap::new();
+        caps.insert("ph_pro".to_string(), Some(2));
+        caps.insert("team_a".to_string(), None);
+        let tried = HashSet::new();
+
+        // At 1 in-flight, ph_pro is still below its cap of 2.
+        limits.in_flight.insert("ph_pro".into(), 1);
+        limits.in_flight.insert("team_a".into(), 2);
+        assert_eq!(
+            select_balanced_with_limits(&limits, &ids, &priorities, &caps, &tried, 1000).as_deref(),
+            Some("ph_pro")
+        );
+
+        // At 2 in-flight, ph_pro hits its hard cap of 2 and MUST NOT be selected even if team_a is busy.
+        limits.in_flight.insert("ph_pro".into(), 2);
+        limits.in_flight.insert("team_a".into(), 5);
+        assert_eq!(
+            select_balanced_with_limits(&limits, &ids, &priorities, &caps, &tried, 1000).as_deref(),
+            Some("team_a")
+        );
+
+        // If ph_pro is the only candidate and already at cap, returns None (triggers wait loop).
+        assert_eq!(
+            select_balanced_with_limits(
+                &limits,
+                &["ph_pro".to_string()],
+                &priorities,
+                &caps,
+                &tried,
+                1000
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn weekly_reserve_stops_both_dual_window_and_weekly_only_pro() {
+        let now = Utc::now().timestamp();
+        let make = |id: &str| -> crate::account::Account {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "name": id,
+                "kind": "chatgpt_oauth",
+                "created_at": "2026-01-01T00:00:00Z",
+                "auth_json": {"tokens": {"access_token": "tok"}},
+                "image_auto_switch_enabled": true,
+                "min_weekly_left_pct": 10
+            }))
+            .unwrap()
+        };
+        let mut store = AccountStore::default();
+
+        // 1) Dual-window Team with weekly_left=10% and min_weekly_left_pct=10 -> excluded
+        let mut team = make("team_1");
+        team.cached_quota = Some(crate::account::CachedQuota {
+            desktop_gate: None,
+            five_hour_left: 100.0,
+            five_hour_reset: "".into(),
+            five_hour_reset_at: Some(now + 10_000),
+            primary_window_seconds: Some(18_000),
+            five_hour_label: "5H 限额".into(),
+            weekly_left: 10.0,
+            weekly_reset: "".into(),
+            weekly_reset_at: Some(now + 100_000),
+            secondary_window_seconds: Some(604_800),
+            weekly_label: "周限额".into(),
+            plan_type: "team".into(),
+            is_valid_for_cli: true,
+            credits_balance: Some(0.0),
+            has_credits: false,
+            reset_credits: Some(0),
+            spark: None,
+            luna_reserve: None,
+            updated_at: Utc::now(),
+        });
+
+        // 2) Weekly-only Pro with five_hour_left=9% (label 周限额) and min_weekly_left_pct=10 -> excluded
+        let mut pro = make("pro_1");
+        pro.cached_quota = Some(crate::account::CachedQuota {
+            desktop_gate: None,
+            five_hour_left: 9.0,
+            five_hour_reset: "".into(),
+            five_hour_reset_at: Some(now + 100_000),
+            primary_window_seconds: Some(604_800),
+            five_hour_label: "周限额".into(),
+            weekly_left: 100.0,
+            weekly_reset: "".into(),
+            weekly_reset_at: None,
+            secondary_window_seconds: None,
+            weekly_label: "周限额".into(),
+            plan_type: "pro".into(),
+            is_valid_for_cli: true,
+            credits_balance: Some(0.0),
+            has_credits: false,
+            reset_credits: Some(0),
+            spark: None,
+            luna_reserve: None,
+            updated_at: Utc::now(),
+        });
+
+        // 3) Healthy account above reserve (15% > 10%) -> included
+        let mut ok_acc = pro.clone();
+        ok_acc.id = "pro_ok".into();
+        ok_acc.cached_quota.as_mut().unwrap().five_hour_left = 15.0;
+
+        // 4) Expired weekly window (reset_at <= now) with stale 0% -> auto-resumes!
+        let mut reset_acc = team.clone();
+        reset_acc.id = "team_reset".into();
+        reset_acc.cached_quota.as_mut().unwrap().weekly_left = 0.0;
+        reset_acc.cached_quota.as_mut().unwrap().weekly_reset_at = Some(now - 10);
+
+        store.accounts.insert(team.id.clone(), team);
+        store.accounts.insert(pro.id.clone(), pro);
+        store.accounts.insert(ok_acc.id.clone(), ok_acc);
+        store.accounts.insert(reset_acc.id.clone(), reset_acc);
+
+        let got = candidates(&store, None);
+        assert_eq!(got, vec!["pro_ok".to_string(), "team_reset".to_string()]);
+    }
+
+    #[test]
+    fn reconcile_quota_resets_clears_stale_weekly_block_but_keeps_24h_imagegen_block() {
+        let now = 1_797_650_000;
+        let mut limits = ImageLimits::default();
+        // 1) Pro weekly block from before reset card (resets Dec 24, 10080 min window)
+        limits.accounts.insert(
+            "pro_reset".into(),
+            ImageLimit {
+                resets_at: now + 5 * 86400,
+                limit_window_minutes: Some(10080),
+            },
+        );
+        limits.usage.insert(
+            "pro_reset".into(),
+            ImageUsage {
+                used_percent: 100.0,
+                reset_at: Some(now + 5 * 86400),
+                window_minutes: Some(10080),
+                observed_at: now - 600,
+            },
+        );
+        // 2) Team dedicated 24h imagegen block (1440 min window)
+        limits.accounts.insert(
+            "team_24h".into(),
+            ImageLimit {
+                resets_at: now + 86400,
+                limit_window_minutes: Some(1440),
+            },
+        );
+
+        let mut hints = BTreeMap::new();
+        // Pro reset card redeemed -> weekly_left=100%, reset_at moved forward to +7 days
+        hints.insert(
+            "pro_reset".into(),
+            QuotaResetHint {
+                weekly_reset_at: Some(now + 7 * 86400),
+                weekly_left: 100.0,
+                updated_at: now - 60,
+                is_weekly_only_pro: true,
+            },
+        );
+        // Team text weekly quota is 100% with weekly_reset_at > 24h block — MUST NOT clear 24h imagegen block!
+        hints.insert(
+            "team_24h".into(),
+            QuotaResetHint {
+                weekly_reset_at: Some(now + 4 * 86400),
+                weekly_left: 100.0,
+                updated_at: now - 10,
+                is_weekly_only_pro: false,
+            },
+        );
+
+        assert_eq!(limits.reconcile_quota_resets(&hints, now), 1);
+        assert!(limits.blocked_until("pro_reset", now).is_none());
+        assert!(limits.usage.get("pro_reset").is_none());
+        assert!(limits.blocked_until("team_24h", now).is_some());
     }
 }

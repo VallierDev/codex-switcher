@@ -665,8 +665,28 @@
 .quota-mini-card.image-quota.limited .quota-percent.red { color: var(--text-muted); }
 .quota-mini-card.image-quota { height: auto; min-height: 24px; flex-wrap: wrap; padding-top: 3px; padding-bottom: 3px; }
 .image-generated-count { position: relative; z-index: 1; width: 100%; font-size: 10px; color: var(--text-muted); }
-.rotation-pools { display: flex; gap: 16px; align-items: center; margin: 1px 0 5px; font-size: 11px; color: var(--text-secondary); }
-.rotation-pools label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.rotation-pools {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px 8px;
+    align-items: center;
+    margin: 1px 0 6px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    max-width: 100%;
+    min-width: 0;
+}
+.rotation-pools label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+.rotation-pools select {
+    flex-shrink: 0;
+}
 .rotation-pools input { margin: 0; accent-color: var(--primary-color); }
 
 .quota-mini-card.credits {

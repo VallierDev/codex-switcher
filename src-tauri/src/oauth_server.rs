@@ -386,8 +386,16 @@ pub async fn copy_to_clipboard(text: String) -> Result<(), String> {
 }
 
 /// 最后一步：使用捕获到的 Code 交换 Token (由前端触发)
+#[allow(dead_code)]
 #[tauri::command]
 pub async fn complete_oauth_login(code: String) -> Result<oauth::TokenResponse, String> {
+    complete_oauth_login_with_proxy(code, None).await
+}
+
+pub async fn complete_oauth_login_with_proxy(
+    code: String,
+    proxy_node: Option<&str>,
+) -> Result<oauth::TokenResponse, String> {
     // 提取所需数据并立即释放锁，避免跨 await 持有 MutexGuard
     let (code_verifier, port) = {
         let _lifecycle = get_login_lifecycle().lock().await;
@@ -398,7 +406,194 @@ pub async fn complete_oauth_login(code: String) -> Result<oauth::TokenResponse, 
 
     let redirect_uri = format!("http://localhost:{}/auth/callback", port);
 
-    oauth::exchange_code(&code, &redirect_uri, &code_verifier).await
+    oauth::exchange_code_with_proxy(&code, &redirect_uri, &code_verifier, proxy_node).await
+}
+
+/// 清理 2 小时前遗留的临时 OAuth Chrome Profile 目录，避免 /tmp 堆积。
+fn cleanup_stale_oauth_chrome_profiles() {
+    let tmp = std::env::temp_dir();
+    let Ok(entries) = std::fs::read_dir(&tmp) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(2 * 3600))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("codex-switcher-oauth-") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_dir() && meta.modified().map(|m| m < cutoff).unwrap_or(false) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+fn find_chrome_executable() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    ];
+    #[cfg(target_os = "windows")]
+    let candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let candidates = [
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+    ];
+    candidates
+        .iter()
+        .map(std::path::PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+/// 启动一个全新、零 Cookie、绑定指定出口 SOCKS5 节点的独立 Chrome 窗口打开 OAuth 授权链接。
+/// DNS 经由 SOCKS5 远端解析，仅排除 localhost/127.0.0.1 以便回调跳回本机 1455 端口。
+#[tauri::command]
+pub async fn open_oauth_url_in_proxied_chrome(
+    url: String,
+    proxy_node: String,
+) -> Result<(), String> {
+    let trimmed_url = url.trim();
+    if !trimmed_url.starts_with("https://auth.openai.com/")
+        && !trimmed_url.starts_with("https://accounts.google.com/")
+    {
+        return Err("只允许用独立代理 Chrome 打开官方 OAuth 授权链接".to_string());
+    }
+    let node = proxy_node.trim();
+    if node.is_empty() {
+        return Err("请先选择一个出口节点".to_string());
+    }
+    let port = crate::proxy_nodes::proxy_port_for(node)
+        .ok_or_else(|| format!("选定的出口节点 {node} 不在本地节点表（fail-closed）"))?;
+    let chrome = find_chrome_executable()
+        .ok_or_else(|| "未找到本机 Google Chrome 可执行文件".to_string())?;
+
+    cleanup_stale_oauth_chrome_profiles();
+    let profile_dir =
+        std::env::temp_dir().join(format!("codex-switcher-oauth-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&profile_dir)
+        .map_err(|e| format!("创建临时 Chrome 配置目录失败: {e}"))?;
+
+    let ext_dir = dirs::home_dir()
+        .map(|h| h.join("Documents/projects/Agents/pod_api_workers/cookie-sync-extension"))
+        .filter(|p| p.join("manifest.json").is_file());
+    let debug_port = if ext_dir.is_some() {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .ok()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port())
+    } else {
+        None
+    };
+
+    let mut cmd = std::process::Command::new(&chrome);
+    cmd.arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg(format!("--proxy-server=socks5://127.0.0.1:{port}"))
+        .arg("--proxy-bypass-list=localhost;127.0.0.1")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--new-window");
+
+    // Chrome 137+ 在正式版 Google Chrome 中移除了 --load-extension，改用 CDP Extensions.loadUnpacked 加载未打包插件。
+    if let Some(cdp_port) = debug_port {
+        cmd.arg(format!("--remote-debugging-port={cdp_port}"))
+            .arg("--enable-unsafe-extension-debugging");
+    }
+
+    cmd.arg(trimmed_url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    cmd.spawn()
+        .map_err(|e| format!("启动独立代理 Chrome 失败: {e}"))?;
+    println!(
+        "[OAuth] 已启动隔离 Chrome（节点={node} socks5=127.0.0.1:{port} profile={}）",
+        profile_dir.display()
+    );
+
+    if let (Some(cdp_port), Some(ext_path)) = (debug_port, ext_dir) {
+        let ext_str = ext_path.to_string_lossy().to_string();
+        tokio::spawn(async move {
+            match load_unpacked_extension_via_cdp(cdp_port, &ext_str).await {
+                Ok(ext_id) => println!(
+                    "[OAuth] 已通过 CDP 加载插件 cookie-sync-extension（id={ext_id}）"
+                ),
+                Err(e) => eprintln!(
+                    "[OAuth] 通过 CDP 加载插件 cookie-sync-extension 失败: {e}"
+                ),
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn load_unpacked_extension_via_cdp(cdp_port: u16, ext_path: &str) -> Result<String, String> {
+    use futures_util::{SinkExt, StreamExt};
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let version_url = format!("http://127.0.0.1:{cdp_port}/json/version");
+    let mut ws_url = None;
+    for _ in 0..30 {
+        if let Ok(resp) = client.get(&version_url).send().await {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(url) = json.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
+                    ws_url = Some(url.to_string());
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let ws_url = ws_url.ok_or_else(|| "Chrome CDP port timed out".to_string())?;
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .map_err(|e| format!("Chrome CDP connect failed: {e}"))?;
+    let req = serde_json::json!({
+        "id": 1,
+        "method": "Extensions.loadUnpacked",
+        "params": { "path": ext_path }
+    })
+    .to_string();
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(req.into()))
+        .await
+        .map_err(|e| format!("Extensions.loadUnpacked send failed: {e}"))?;
+    while let Some(msg) = ws.next().await {
+        let msg = msg.map_err(|e| format!("Chrome CDP read failed: {e}"))?;
+        if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(txt.as_str()) {
+                if val.get("id").and_then(|v| v.as_i64()) == Some(1) {
+                    if let Some(err) = val.get("error") {
+                        return Err(format!("Chrome CDP error: {err}"));
+                    }
+                    let id = val
+                        .pointer("/result/id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let _ = ws.close(None).await;
+                    return Ok(id);
+                }
+            }
+        }
+    }
+    Err("Chrome CDP connection closed early".to_string())
 }
 
 #[cfg(test)]

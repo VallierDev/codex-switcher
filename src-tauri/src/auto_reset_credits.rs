@@ -109,6 +109,7 @@ async fn check_account(app: tauri::AppHandle, id: String, ledger: Arc<Mutex<Ledg
     ledger.lock().map_err(|e| e.to_string())?.finish(&key, &result.code)?;
     println!("[AutoResetCredits] account={} result={} windows={}", id, result.code, result.windows_reset);
     if result.ok || result.code == "already_redeemed" {
+        crate::proxy::clear_account_image_limit(&id);
         // Read actual quota back; never fabricate fresh quota from a POST response.
         let _ = crate::get_quota_by_id(app.state::<AppState>(), app.clone(), id).await;
         let _ = app.emit("accounts-updated", ());

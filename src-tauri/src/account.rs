@@ -565,6 +565,15 @@ pub struct Account {
     /// 最近一次独立出口节点连接失败的简短原因（供 UI tooltip 展示）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_proxy_error: Option<String>,
+    /// 生图调度优先级（越大越优先；默认 0 = 普通，正数如 10 = 优先燃尽一次性/高风险号，负数如 -10 = 备用）
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub image_priority: i32,
+    /// 单号生图硬并发上限（None 或 0 = 默认无硬上限，正数如 1/2/3 = 同时在途生图请求绝不超过该值，防低价区 Pro 触发降权）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_max_concurrency: Option<u32>,
+    /// 单号周限额保底百分比（None 或 0 = 不预留；如 10 = 周限额剩余 <= 10% 时自动暂停该号生图和常规切号，把最后 10% 留给网页端）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_weekly_left_pct: Option<u32>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -572,6 +581,10 @@ fn is_false(b: &bool) -> bool {
 }
 
 fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_i32(v: &i32) -> bool {
     *v == 0
 }
 
@@ -596,6 +609,30 @@ impl Account {
     /// 是否走 ChatGPT 订阅那条路径（chatgpt.com/backend-api/codex）
     pub fn is_chatgpt_oauth(&self) -> bool {
         self.effective_kind() == AccountKind::ChatgptOauth
+    }
+
+    /// True when the account configures a weekly quota reserve (`min_weekly_left_pct > 0`)
+    /// and its active (not yet reset) weekly remaining percentage is at or below that reserve.
+    pub fn weekly_reserve_reached(&self, now: i64) -> bool {
+        let Some(min_pct) = self.min_weekly_left_pct.filter(|&v| v > 0) else {
+            return false;
+        };
+        let Some(q) = self.cached_quota.as_ref() else {
+            return false;
+        };
+        // Dual-window accounts (5h + 7d): weekly quota is in `weekly_left` / `weekly_reset_at`.
+        if let Some(reset_at) = q.weekly_reset_at {
+            return reset_at > now && q.weekly_left <= min_pct as f64;
+        }
+        // Single-window weekly Pro (primary_window_seconds >= 3 days, e.g. 604800s):
+        // weekly quota is stored in `five_hour_left` / `five_hour_reset_at`.
+        let is_weekly_primary = q.primary_window_seconds.is_some_and(|s| s >= 3 * 86400)
+            || q.five_hour_label.contains("周");
+        if is_weekly_primary {
+            let active = q.five_hour_reset_at.is_none_or(|reset_at| reset_at > now);
+            return active && q.five_hour_left <= min_pct as f64;
+        }
+        false
     }
 
     /// 是否中转站账号
@@ -1601,6 +1638,9 @@ impl AccountStore {
             proxy_error_streak: 0,
             last_proxy_error_at: None,
             last_proxy_error: None,
+            image_priority: 0,
+            image_max_concurrency: None,
+            min_weekly_left_pct: None,
         };
 
         self.accounts.insert(id.clone(), account.clone());
@@ -1681,6 +1721,9 @@ impl AccountStore {
             proxy_error_streak: 0,
             last_proxy_error_at: None,
             last_proxy_error: None,
+            image_priority: 0,
+            image_max_concurrency: None,
+            min_weekly_left_pct: None,
         };
 
         self.accounts.insert(id.clone(), account.clone());
@@ -1743,6 +1786,9 @@ impl AccountStore {
             proxy_error_streak: 0,
             last_proxy_error_at: None,
             last_proxy_error: None,
+            image_priority: 0,
+            image_max_concurrency: None,
+            min_weekly_left_pct: None,
         };
 
         self.accounts.insert(id, account.clone());

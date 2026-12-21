@@ -33,6 +33,9 @@ pub struct ProxyNodeInfo {
 }
 
 const ANNUAL_250_NODE_NAMES: &[&str] = &[
+    "Self-199-CF",
+    "Self-DE-CF",
+    "Self-161-claude",
     "Self-LA-5804-HY2",
     "Self-LA-5804-Reality",
     "Self-167-claude",
@@ -44,11 +47,9 @@ const ANNUAL_250_NODE_NAMES: &[&str] = &[
     "Self-FRA-Reality-Mux",
 ];
 
-/// Oracle Osaka datacenter nodes prone to OpenAI `server_is_overloaded` risk flags.
-/// Excluded from UI selection, CPM alignment, and runtime resolution.
+/// Oracle Osaka direct Reality node (`Self-199-osaka`) and legacy aliases excluded from selection.
 const DISALLOWED_PROXY_NODE_NAMES: &[&str] = &[
     "Self-199-osaka",
-    "Self-161-claude",
     "161-claude",
     "161-TUIC",
     "161-CF",
@@ -512,9 +513,11 @@ mod tests {
         assert_eq!(map_table.get("Self-199-osaka"), Some(&40203));
 
         assert!(is_annual_250_node("Self-167-TUIC"));
+        assert!(is_annual_250_node("Self-199-CF"));
+        assert!(is_annual_250_node("Self-161-claude"));
         assert!(!is_annual_250_node("Self-199-osaka"));
         assert!(is_disallowed_proxy_node("Self-199-osaka"));
-        assert!(is_disallowed_proxy_node("Self-161-claude"));
+        assert!(!is_disallowed_proxy_node("Self-161-claude"));
         assert!(!is_annual_250_node("CR-台湾-B"));
 
         let _ = fs::remove_file(list_path);

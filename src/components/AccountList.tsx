@@ -371,6 +371,7 @@ export function AccountList({
     const [rotationBusy, setRotationBusy] = useState<Set<string>>(new Set());
     const [proxyNodes, setProxyNodes] = useState<{ name: string; port: number; group: string }[]>([]);
     const [proxyBusy, setProxyBusy] = useState<Set<string>>(new Set());
+    const [priorityBusy, setPriorityBusy] = useState<Set<string>>(new Set());
     const [syncingCpm, setSyncingCpm] = useState(false);
     useEffect(() => {
         let alive = true;
@@ -389,6 +390,48 @@ export function AccountList({
             setTimeout(() => setPushToast(null), 5000);
         } finally {
             setProxyBusy(prev => { const next = new Set(prev); next.delete(id); return next; });
+        }
+    };
+    const setImagePriority = async (id: string, priority: number) => {
+        setPriorityBusy(prev => new Set(prev).add(id));
+        try {
+            await invoke<number>('set_account_image_priority', { id, priority });
+            await onRefreshComplete?.();
+        } catch (error) {
+            setPushToast({ type: 'error', text: String(error) });
+            setTimeout(() => setPushToast(null), 5000);
+        } finally {
+            setPriorityBusy(prev => { const next = new Set(prev); next.delete(id); return next; });
+        }
+    };
+    const setImageMaxConcurrency = async (id: string, maxConcurrency: number | null) => {
+        setPriorityBusy(prev => new Set(prev).add(id));
+        try {
+            await invoke<number | null>('set_account_image_max_concurrency', {
+                id,
+                maxConcurrency,
+            });
+            await onRefreshComplete?.();
+        } catch (error) {
+            setPushToast({ type: 'error', text: String(error) });
+            setTimeout(() => setPushToast(null), 5000);
+        } finally {
+            setPriorityBusy(prev => { const next = new Set(prev); next.delete(id); return next; });
+        }
+    };
+    const setMinWeeklyLeft = async (id: string, minWeeklyLeftPct: number | null) => {
+        setPriorityBusy(prev => new Set(prev).add(id));
+        try {
+            await invoke<number | null>('set_account_min_weekly_left', {
+                id,
+                minWeeklyLeftPct,
+            });
+            await onRefreshComplete?.();
+        } catch (error) {
+            setPushToast({ type: 'error', text: String(error) });
+            setTimeout(() => setPushToast(null), 5000);
+        } finally {
+            setPriorityBusy(prev => { const next = new Set(prev); next.delete(id); return next; });
         }
     };
     const handleSyncCpmProxies = async () => {
@@ -1409,6 +1452,25 @@ export function AccountList({
                                                 title={`独立出口节点：${acc.proxy_node}（同邮箱账号共用此节点）`}
                                             >🌐 {acc.proxy_node}</span>
                                         )}
+                                        {kind === 'chatgpt_oauth' && (acc.image_priority ?? 0) !== 0 && (
+                                            <span
+                                                className="badge"
+                                                style={(acc.image_priority ?? 0) > 0 ? {
+                                                    background: 'rgba(245, 158, 11, 0.2)',
+                                                    color: '#fcd34d',
+                                                    border: '1px solid rgba(245, 158, 11, 0.5)',
+                                                    textTransform: 'none',
+                                                } : {
+                                                    background: 'rgba(148, 163, 184, 0.16)',
+                                                    color: '#cbd5e1',
+                                                    border: '1px solid rgba(148, 163, 184, 0.35)',
+                                                    textTransform: 'none',
+                                                }}
+                                                title={(acc.image_priority ?? 0) > 0
+                                                    ? `生图高优先级（+${acc.image_priority}）：先燃尽此号额度再消耗普通号`
+                                                    : `生图低优先级（${acc.image_priority}）：仅在普通号忙或受限时启用`}
+                                            >{(acc.image_priority ?? 0) >= 20 ? '⚡ 最高优先' : (acc.image_priority ?? 0) > 0 ? '🔥 优先燃尽' : '🌙 备用'}</span>
+                                        )}
                                         {expiry.badge && <span className={`badge account-expiry ${expiry.tone}`} title={expiry.title}>📅 {expiry.badge}</span>}
                                         {usage?.plan_type && <span className="badge plan">{formatPlanLabel(usage.plan_type)}</span>}
                                         {kind === 'chatgpt_oauth' && (() => {
@@ -1506,6 +1568,99 @@ export function AccountList({
                                                 </select>
                                             );
                                         })()}
+                                        <select
+                                            aria-label="生图优先级"
+                                            title="生图调度优先级：优先燃尽（+10/+20）会最先跑满（单号5并发）并优先消耗完，适合当天可能被封的一次性 Plus 号"
+                                            value={acc.image_priority ?? 0}
+                                            disabled={priorityBusy.has(acc.id)}
+                                            onChange={e => void setImagePriority(acc.id, Number(e.target.value))}
+                                            style={{
+                                                maxWidth: 112,
+                                                height: 22,
+                                                fontSize: 11,
+                                                padding: '0 6px',
+                                                borderRadius: 4,
+                                                background: (acc.image_priority ?? 0) > 0
+                                                    ? 'rgba(245, 158, 11, 0.18)'
+                                                    : 'var(--bg-secondary, rgba(255,255,255,0.06))',
+                                                color: (acc.image_priority ?? 0) > 0
+                                                    ? '#fcd34d'
+                                                    : 'var(--text-primary, inherit)',
+                                                border: (acc.image_priority ?? 0) > 0
+                                                    ? '1px solid rgba(245, 158, 11, 0.45)'
+                                                    : '1px solid var(--border-color, rgba(255,255,255,0.14))',
+                                            }}
+                                        >
+                                            <option value={0}>普通</option>
+                                            <option value={10}>🔥 优先燃尽</option>
+                                            <option value={20}>⚡ 最高优先</option>
+                                            <option value={-10}>🌙 备用</option>
+                                        </select>
+                                        <select
+                                            aria-label="生图并发上限"
+                                            title="单号生图硬并发上限：同时在途请求绝不超过该值（低价区 Pro 建议限 1~2 并发防降权）"
+                                            value={acc.image_max_concurrency ?? 0}
+                                            disabled={priorityBusy.has(acc.id)}
+                                            onChange={e => {
+                                                const v = Number(e.target.value);
+                                                void setImageMaxConcurrency(acc.id, v > 0 ? v : null);
+                                            }}
+                                            style={{
+                                                maxWidth: 96,
+                                                height: 22,
+                                                fontSize: 11,
+                                                padding: '0 6px',
+                                                borderRadius: 4,
+                                                background: (acc.image_max_concurrency ?? 0) > 0
+                                                    ? 'rgba(59, 130, 246, 0.18)'
+                                                    : 'var(--bg-secondary, rgba(255,255,255,0.06))',
+                                                color: (acc.image_max_concurrency ?? 0) > 0
+                                                    ? '#93c5fd'
+                                                    : 'var(--text-primary, inherit)',
+                                                border: (acc.image_max_concurrency ?? 0) > 0
+                                                    ? '1px solid rgba(59, 130, 246, 0.45)'
+                                                    : '1px solid var(--border-color, rgba(255,255,255,0.14))',
+                                            }}
+                                        >
+                                            <option value={0}>并发: 默认</option>
+                                            <option value={1}>🚦 限 1 并发</option>
+                                            <option value={2}>🚦 限 2 并发</option>
+                                            <option value={3}>🚦 限 3 并发</option>
+                                            <option value={5}>🚦 限 5 并发</option>
+                                        </select>
+                                        <select
+                                            aria-label="周限额保底"
+                                            title="单号周限额保底：剩余周限额降到该比例及以下时，自动暂停该号生图和常规切号，把最后额度留给网页端正常使用"
+                                            value={acc.min_weekly_left_pct ?? 0}
+                                            disabled={priorityBusy.has(acc.id)}
+                                            onChange={e => {
+                                                const v = Number(e.target.value);
+                                                void setMinWeeklyLeft(acc.id, v > 0 ? v : null);
+                                            }}
+                                            style={{
+                                                maxWidth: 96,
+                                                height: 22,
+                                                fontSize: 11,
+                                                padding: '0 6px',
+                                                borderRadius: 4,
+                                                background: (acc.min_weekly_left_pct ?? 0) > 0
+                                                    ? 'rgba(16, 185, 129, 0.18)'
+                                                    : 'var(--bg-secondary, rgba(255,255,255,0.06))',
+                                                color: (acc.min_weekly_left_pct ?? 0) > 0
+                                                    ? '#6ee7b7'
+                                                    : 'var(--text-primary, inherit)',
+                                                border: (acc.min_weekly_left_pct ?? 0) > 0
+                                                    ? '1px solid rgba(16, 185, 129, 0.45)'
+                                                    : '1px solid var(--border-color, rgba(255,255,255,0.14))',
+                                            }}
+                                        >
+                                            <option value={0}>保底: 不留</option>
+                                            <option value={5}>🛡️ 留 5%</option>
+                                            <option value={10}>🛡️ 留 10%</option>
+                                            <option value={15}>🛡️ 留 15%</option>
+                                            <option value={20}>🛡️ 留 20%</option>
+                                            <option value={30}>🛡️ 留 30%</option>
+                                        </select>
                                     </div>}
                                     {effectiveKind(acc) === 'relay' ? (
                                         <>{<RelayQuotaItem account={acc} cache={relayUsageMap[acc.id]} />} {/28100/.test(acc.relay_base_url || '') && <AgyRelayModelQuotas cache={relayUsageMap[acc.id]} models={relayCurrent.models} />}</>

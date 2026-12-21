@@ -381,6 +381,27 @@ pub(crate) fn image_quota_snapshot() -> serde_json::Value {
         .unwrap_or_else(|| image_proxy::ImageLimits::load().snapshot(Utc::now().timestamp()))
 }
 
+pub(crate) fn clear_account_image_limit(account_id: &str) -> bool {
+    let state = ACTIVE_PROXY_STATE.lock().ok().and_then(|guard| guard.as_ref()?.upgrade());
+    if let Some(state) = state {
+        if let Ok(mut limits) = state.image_limits.lock() {
+            let changed = limits.clear_account(account_id);
+            if changed {
+                let _ = limits.save_to(&image_proxy::ImageLimits::path());
+                println!("[ImageQuota] 主动清除账号 {} 生图冷却锁与旧用量缓存", account_id);
+            }
+            return changed;
+        }
+        return false;
+    }
+    let mut limits = image_proxy::ImageLimits::load();
+    let changed = limits.clear_account(account_id);
+    if changed {
+        let _ = limits.save_to(&image_proxy::ImageLimits::path());
+    }
+    changed
+}
+
 pub(crate) async fn image_history_for_ui(store: &Arc<Mutex<AccountStore>>, days: u32, account: Option<&str>) -> Result<crate::image_history::Report, String> {
     let days = days.clamp(1, 90);
     let local = tauri::async_runtime::spawn_blocking({ let account=account.map(str::to_string); move || crate::image_history::report(days, account.as_deref()) })
@@ -906,6 +927,7 @@ fn ws_spread_account(state: &ProxyState, headers: &hyper::HeaderMap) -> Option<(
                             && !a.is_banned
                             && !a.is_logged_out
                             && !a.is_token_invalid
+                            && !a.weekly_reserve_reached(chrono::Utc::now().timestamp())
                             && a.cached_quota.as_ref().map_or(true, |q| q.has_usable_quota())
                     })
             }).and_then(|id| {
@@ -13111,6 +13133,9 @@ mod tests {
             proxy_error_streak: 0,
             last_proxy_error_at: None,
             last_proxy_error: None,
+            image_priority: 0,
+            image_max_concurrency: None,
+            min_weekly_left_pct: None,
         };
         s.accounts.insert("a".into(), acc);
         let store = Arc::new(Mutex::new(s));

@@ -393,6 +393,109 @@ async fn route(
                         Err(e) => err_resp(e),
                     };
                 }
+                (Method::POST, Some("image-priority")) => {
+                    let bytes = match req.into_body().collect().await {
+                        Ok(body) => body.to_bytes(),
+                        Err(e) => return err_resp(e.to_string()),
+                    };
+                    #[derive(Deserialize)]
+                    struct Patch {
+                        priority: i32,
+                    }
+                    let patch: Patch = match serde_json::from_slice(&bytes) {
+                        Ok(p) => p,
+                        Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+                    };
+                    let mut store = match state.store.lock() {
+                        Ok(s) => s,
+                        Err(e) => return err_resp(e.to_string()),
+                    };
+                    let Some(a) = store.accounts.get_mut(id) else {
+                        return json_resp(StatusCode::NOT_FOUND, json!({"error": "Account not found"}));
+                    };
+                    if !a.is_chatgpt_oauth() {
+                        return json_resp(StatusCode::BAD_REQUEST, json!({"error": "Not a ChatGPT account"}));
+                    }
+                    a.image_priority = patch.priority.clamp(-100, 100);
+                    let saved = store.save();
+                    drop(store);
+                    let _ = state.app_handle.emit("accounts-updated", ());
+                    return match saved {
+                        Ok(()) => json_resp(StatusCode::OK, json!({"ok": true, "priority": patch.priority.clamp(-100, 100)})),
+                        Err(e) => err_resp(e),
+                    };
+                }
+                (Method::POST, Some("image-max-concurrency")) => {
+                    #[derive(serde::Deserialize)]
+                    struct Patch {
+                        max_concurrency: Option<u32>,
+                    }
+                    let bytes = match req.into_body().collect().await {
+                        Ok(b) => b.to_bytes(),
+                        Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+                    };
+                    let patch: Patch = match serde_json::from_slice(&bytes) {
+                        Ok(p) => p,
+                        Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+                    };
+                    let normalized = patch.max_concurrency.filter(|&v| v > 0).map(|v| v.clamp(1, 20));
+                    let mut store = match state.store.lock() {
+                        Ok(s) => s,
+                        Err(e) => return err_resp(e.to_string()),
+                    };
+                    let Some(a) = store.accounts.get_mut(id) else {
+                        return json_resp(StatusCode::NOT_FOUND, json!({"error": "Account not found"}));
+                    };
+                    if !a.is_chatgpt_oauth() {
+                        return json_resp(StatusCode::BAD_REQUEST, json!({"error": "Not a ChatGPT account"}));
+                    }
+                    a.image_max_concurrency = normalized;
+                    let saved = store.save();
+                    drop(store);
+                    let _ = state.app_handle.emit("accounts-updated", ());
+                    return match saved {
+                        Ok(()) => json_resp(StatusCode::OK, json!({"ok": true, "max_concurrency": normalized})),
+                        Err(e) => err_resp(e),
+                    };
+                }
+                (Method::POST, Some("min-weekly-left")) => {
+                    #[derive(serde::Deserialize)]
+                    struct Patch {
+                        min_weekly_left_pct: Option<u32>,
+                    }
+                    let bytes = match req.into_body().collect().await {
+                        Ok(b) => b.to_bytes(),
+                        Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+                    };
+                    let patch: Patch = match serde_json::from_slice(&bytes) {
+                        Ok(p) => p,
+                        Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+                    };
+                    let normalized = patch.min_weekly_left_pct.filter(|&v| v > 0).map(|v| v.clamp(1, 95));
+                    let mut store = match state.store.lock() {
+                        Ok(s) => s,
+                        Err(e) => return err_resp(e.to_string()),
+                    };
+                    let Some(a) = store.accounts.get_mut(id) else {
+                        return json_resp(StatusCode::NOT_FOUND, json!({"error": "Account not found"}));
+                    };
+                    if !a.is_chatgpt_oauth() {
+                        return json_resp(StatusCode::BAD_REQUEST, json!({"error": "Not a ChatGPT account"}));
+                    }
+                    a.min_weekly_left_pct = normalized;
+                    let saved = store.save();
+                    drop(store);
+                    let _ = state.app_handle.emit("accounts-updated", ());
+                    return match saved {
+                        Ok(()) => json_resp(StatusCode::OK, json!({"ok": true, "min_weekly_left_pct": normalized})),
+                        Err(e) => err_resp(e),
+                    };
+                }
+                (Method::POST, Some("clear-image-limit")) => {
+                    let cleared = crate::proxy::clear_account_image_limit(id);
+                    let _ = state.app_handle.emit("accounts-updated", ());
+                    return json_resp(StatusCode::OK, json!({"ok": true, "cleared": cleared}));
+                }
                 (Method::GET, Some("token")) => return handle_get_token(&state, id),
                 (Method::GET, Some("antigravity-token")) => {
                     return handle_antigravity_token(&state, id, false).await;
@@ -491,6 +594,9 @@ fn handle_list_quota(state: &ApiState) -> Response<ResponseBody> {
                 "proxy_error_streak": a.proxy_error_streak,
                 "last_proxy_error_at": a.last_proxy_error_at,
                 "last_proxy_error": a.last_proxy_error,
+                "image_priority": a.image_priority,
+                "image_max_concurrency": a.image_max_concurrency,
+                "min_weekly_left_pct": a.min_weekly_left_pct,
             })
         })
         .collect();
@@ -1006,6 +1112,15 @@ async fn handle_upsert(state: &ApiState, req: Request<Incoming>) -> Response<Res
                 }
                 if to_write.proxy_node.is_none() {
                     to_write.proxy_node = old.proxy_node.clone();
+                }
+                if to_write.image_priority == 0 && old.image_priority != 0 {
+                    to_write.image_priority = old.image_priority;
+                }
+                if to_write.image_max_concurrency.is_none() && old.image_max_concurrency.is_some() {
+                    to_write.image_max_concurrency = old.image_max_concurrency;
+                }
+                if to_write.min_weekly_left_pct.is_none() && old.min_weekly_left_pct.is_some() {
+                    to_write.min_weekly_left_pct = old.min_weekly_left_pct;
                 }
                 if to_write.proxy_error_streak == 0
                     && old.proxy_error_streak > 0

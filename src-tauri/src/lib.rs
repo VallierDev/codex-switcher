@@ -294,6 +294,99 @@ async fn set_account_proxy_node(
 }
 
 #[tauri::command]
+async fn set_account_image_priority(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    priority: i32,
+) -> Result<i32, String> {
+    let clamped = priority.clamp(-100, 100);
+    let config = {
+        let mut s = state.store.lock().map_err(|e| e.to_string())?;
+        let acc = s.accounts.get_mut(&id).ok_or("Account not found")?;
+        if !acc.is_chatgpt_oauth() {
+            return Err("生图优先级仅适用于 ChatGPT 订阅账号".into());
+        }
+        acc.image_priority = clamped;
+        s.save()?;
+        (
+            s.settings.remote_mode.clone(),
+            s.settings.remote_server_url.clone(),
+            s.settings.remote_server_url_fallback.clone(),
+            s.settings.remote_shared_secret.clone(),
+        )
+    };
+    let _ = app.emit("accounts-updated", ());
+    if config.0 == "client" && !config.3.is_empty() {
+        let base = remote_client::resolve_base_url(&config.1, &config.2).await?;
+        remote_client::set_image_priority(&base, &config.3, &id, clamped).await?;
+    }
+    Ok(clamped)
+}
+
+#[tauri::command]
+async fn set_account_image_max_concurrency(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    max_concurrency: Option<u32>,
+) -> Result<Option<u32>, String> {
+    let normalized = max_concurrency.filter(|&v| v > 0).map(|v| v.clamp(1, 20));
+    let config = {
+        let mut s = state.store.lock().map_err(|e| e.to_string())?;
+        let acc = s.accounts.get_mut(&id).ok_or("Account not found")?;
+        if !acc.is_chatgpt_oauth() {
+            return Err("生图并发上限仅适用于 ChatGPT 订阅账号".into());
+        }
+        acc.image_max_concurrency = normalized;
+        s.save()?;
+        (
+            s.settings.remote_mode.clone(),
+            s.settings.remote_server_url.clone(),
+            s.settings.remote_server_url_fallback.clone(),
+            s.settings.remote_shared_secret.clone(),
+        )
+    };
+    let _ = app.emit("accounts-updated", ());
+    if config.0 == "client" && !config.3.is_empty() {
+        let base = remote_client::resolve_base_url(&config.1, &config.2).await?;
+        remote_client::set_image_max_concurrency(&base, &config.3, &id, normalized).await?;
+    }
+    Ok(normalized)
+}
+
+#[tauri::command]
+async fn set_account_min_weekly_left(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    min_weekly_left_pct: Option<u32>,
+) -> Result<Option<u32>, String> {
+    let normalized = min_weekly_left_pct.filter(|&v| v > 0).map(|v| v.clamp(1, 95));
+    let config = {
+        let mut s = state.store.lock().map_err(|e| e.to_string())?;
+        let acc = s.accounts.get_mut(&id).ok_or("Account not found")?;
+        if !acc.is_chatgpt_oauth() {
+            return Err("周限额保底仅适用于 ChatGPT 订阅账号".into());
+        }
+        acc.min_weekly_left_pct = normalized;
+        s.save()?;
+        (
+            s.settings.remote_mode.clone(),
+            s.settings.remote_server_url.clone(),
+            s.settings.remote_server_url_fallback.clone(),
+            s.settings.remote_shared_secret.clone(),
+        )
+    };
+    let _ = app.emit("accounts-updated", ());
+    if config.0 == "client" && !config.3.is_empty() {
+        let base = remote_client::resolve_base_url(&config.1, &config.2).await?;
+        remote_client::set_min_weekly_left(&base, &config.3, &id, normalized).await?;
+    }
+    Ok(normalized)
+}
+
+#[tauri::command]
 async fn sync_accounts_proxy_from_cpm(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -1346,6 +1439,10 @@ async fn save_token_as_account(
     app: &tauri::AppHandle,
     token_res: oauth::TokenResponse,
     notes: Option<String>,
+    proxy_node: Option<String>,
+    image_priority: Option<i32>,
+    text_auto_switch_enabled: Option<bool>,
+    image_auto_switch_enabled: Option<bool>,
 ) -> Result<Account, String> {
     if token_res.refresh_token.is_none() {
         return Err("OAuth 未返回 refresh_token，无法自动续期".to_string());
@@ -1356,6 +1453,11 @@ async fn save_token_as_account(
         .as_ref()
         .and_then(|id_t| oauth::parse_user_info(id_t))
         .ok_or("无法从授权响应中解析用户信息 (Missing ID Token)")?;
+
+    let normalized_node = proxy_node
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let clamped_priority = image_priority.map(|p| p.clamp(-100, 100));
 
     let (account, is_client_mode) = {
         let mut store = state.store.lock().map_err(|e| e.to_string())?;
@@ -1380,6 +1482,22 @@ async fn save_token_as_account(
         account.refresh_token = token_res.refresh_token.clone();
         if let Some(acc) = store.accounts.get_mut(&account.id) {
             acc.refresh_token = token_res.refresh_token;
+            if let Some(prio) = clamped_priority {
+                acc.image_priority = prio;
+                account.image_priority = prio;
+            }
+            if let Some(enabled) = text_auto_switch_enabled {
+                acc.text_auto_switch_enabled = enabled;
+                account.text_auto_switch_enabled = enabled;
+            }
+            if let Some(enabled) = image_auto_switch_enabled {
+                acc.image_auto_switch_enabled = enabled;
+                account.image_auto_switch_enabled = enabled;
+            }
+        }
+        if let Some(ref node) = normalized_node {
+            let _ = store.set_proxy_node_for_account(&account.id, Some(node.clone()));
+            account.proxy_node = Some(node.clone());
         }
 
         store.save()?;
@@ -1409,6 +1527,14 @@ async fn save_token_as_account(
                             }
                         }
                         let _ = app.emit("accounts-updated", ());
+                    }
+                    if outcome.upserted == "merged" {
+                        if let Some(enabled) = text_auto_switch_enabled {
+                            let _ = remote_client::set_rotation(&url, &secret, &outcome.id, "text", enabled).await;
+                        }
+                        if let Some(enabled) = image_auto_switch_enabled {
+                            let _ = remote_client::set_rotation(&url, &secret, &outcome.id, "image", enabled).await;
+                        }
                     }
                     println!(
                         "[Login] 已推送新账号到 Server：id={} action={} quota_refreshed={}",
@@ -1447,19 +1573,34 @@ async fn force_overwrite_disk_with_current(
     Ok("已覆盖 ~/.codex/auth.json".to_string())
 }
 
-/// 完成 OAuth 登录并保存账号
+/// 完成 OAuth 登录并保存账号（支持授权时预选独立出口节点、生图优先级与切号开关）
 #[tauri::command]
 async fn finalize_oauth_login(
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
     code: String,
+    proxy_node: Option<String>,
+    image_priority: Option<i32>,
+    text_auto_switch_enabled: Option<bool>,
+    image_auto_switch_enabled: Option<bool>,
 ) -> Result<Account, String> {
-    let token_res = oauth_server::complete_oauth_login(code).await?;
+    let normalized_node = proxy_node
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let token_res = oauth_server::complete_oauth_login_with_proxy(
+        code,
+        normalized_node.as_deref(),
+    )
+    .await?;
     save_token_as_account(
         &state,
         &app,
         token_res,
         Some("OpenAI OAuth 登录".to_string()),
+        normalized_node,
+        image_priority,
+        text_auto_switch_enabled,
+        image_auto_switch_enabled,
     )
     .await
 }
@@ -2765,6 +2906,18 @@ fn apply_remote_routing_entries(
                 acc.last_proxy_error = e.last_proxy_error.clone();
                 dirty = true;
             }
+            if acc.image_priority != e.image_priority {
+                acc.image_priority = e.image_priority;
+                dirty = true;
+            }
+            if acc.image_max_concurrency != e.image_max_concurrency {
+                acc.image_max_concurrency = e.image_max_concurrency;
+                dirty = true;
+            }
+            if acc.min_weekly_left_pct != e.min_weekly_left_pct {
+                acc.min_weekly_left_pct = e.min_weekly_left_pct;
+                dirty = true;
+            }
             if acc.is_banned != e.is_banned {
                 acc.is_banned = e.is_banned;
                 dirty = true;
@@ -3021,6 +3174,9 @@ pub fn start_quota_refresh(
                                                     acc.proxy_error_streak = e.proxy_error_streak;
                                                     acc.last_proxy_error_at = e.last_proxy_error_at;
                                                     acc.last_proxy_error = e.last_proxy_error.clone();
+                                                    acc.image_priority = e.image_priority;
+                                                    acc.image_max_concurrency = e.image_max_concurrency;
+                                                    acc.min_weekly_left_pct = e.min_weekly_left_pct;
                                                     acc.is_banned = e.is_banned;
                                                     acc.is_token_invalid = e.is_token_invalid;
                                                     acc.is_logged_out = e.is_logged_out;
@@ -3663,6 +3819,7 @@ pub(crate) fn priority_subscription_account(store: &AccountStore) -> Option<&acc
         && !account.is_banned && !account.is_token_invalid && !account.is_logged_out
         && !quota.desktop_gate.as_ref().is_some_and(usage::DesktopUsageGate::workspace_blocked)
         && quota.has_rate_limit_quota_at(chrono::Utc::now().timestamp())
+        && !account.weekly_reserve_reached(chrono::Utc::now().timestamp())
         && !anchor_text_reserve_reached(store, &account.id))
         .then_some(account)
 }
@@ -3697,6 +3854,7 @@ fn rank_candidate_accounts(store: &AccountStore, include_current: bool) -> Vec<(
             || account.is_antigravity_oauth()
             || account.cached_quota.as_ref().and_then(|quota| quota.desktop_gate.as_ref())
                 .is_some_and(usage::DesktopUsageGate::workspace_blocked)
+            || account.weekly_reserve_reached(now)
             || anchor_text_reserve_reached(store, &account.id)
         {
             continue;
@@ -4360,7 +4518,7 @@ async fn resolve_account_access_token(
     id: &str,
     relay_err: &str,
 ) -> Result<(String, Option<String>), String> {
-    let (access_token_opt, account_id, refresh_token, is_client_or_solo) = {
+    let (access_token_opt, account_id, refresh_token, is_client_or_solo, primary, fallback, secret) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let account = store
             .accounts
@@ -4376,8 +4534,33 @@ async fn resolve_account_access_token(
             .clone()
             .or_else(|| AccountStore::extract_refresh_token(&account.auth_json));
         let solo_or_client = matches!(store.settings.remote_mode.as_str(), "client" | "solo");
-        (at, aid, rt, solo_or_client)
+        (
+            at,
+            aid,
+            rt,
+            solo_or_client,
+            store.settings.remote_server_url.clone(),
+            store.settings.remote_server_url_fallback.clone(),
+            store.settings.remote_shared_secret.clone(),
+        )
     };
+
+    // client/solo 模式下 RT 轮换由 Server 独占；先从 Server 拉取最新 token，避免本机旧缓存触发 401。
+    if is_client_or_solo && !secret.is_empty() {
+        if let Ok(base) = remote_client::resolve_base_url(&primary, &fallback).await {
+            if let Ok(remote) = remote_client::fetch_token(&base, &secret, id).await {
+                let fresh_at = AccountStore::extract_access_token(&remote.auth_json);
+                let fresh_aid = AccountStore::extract_account_id(&remote.auth_json).or(account_id.clone());
+                if let Ok(mut store) = state.store.lock() {
+                    store.sync_account_from_auth_json(id, remote.auth_json);
+                    let _ = store.save();
+                }
+                if let Some(at) = fresh_at {
+                    return Ok((at, fresh_aid));
+                }
+            }
+        }
+    }
 
     let access_token = if let Some(at) = access_token_opt {
         at
@@ -4435,7 +4618,26 @@ async fn consume_reset_credit(
     let _guard = auto_reset_credits::redemption_guard(&id).await;
     let (access_token, account_id) =
         resolve_account_access_token(&state, &id, "RELAY_ACCOUNT:中转站账号不支持主动重置").await?;
-    usage::consume_reset_credit(&access_token, account_id.as_deref()).await
+    let res = usage::consume_reset_credit(&access_token, account_id.as_deref()).await?;
+    if res.ok || res.code == "already_redeemed" {
+        proxy::clear_account_image_limit(&id);
+        let remote_cfg = state.store.lock().ok().map(|s| {
+            (
+                s.settings.remote_mode.clone(),
+                s.settings.remote_server_url.clone(),
+                s.settings.remote_server_url_fallback.clone(),
+                s.settings.remote_shared_secret.clone(),
+            )
+        });
+        if let Some((mode, primary, fallback, secret)) = remote_cfg {
+            if matches!(mode.as_str(), "client" | "solo") && !secret.is_empty() {
+                if let Ok(base) = remote_client::resolve_base_url(&primary, &fallback).await {
+                    let _ = remote_client::clear_image_limit(&base, &secret, &id).await;
+                }
+            }
+        }
+    }
+    Ok(res)
 }
 
 /// An isolated CODEX_HOME must not pin a retired model. Let the installed
@@ -7135,6 +7337,9 @@ pub fn run() {
             get_image_history,
             list_proxy_nodes,
             set_account_proxy_node,
+            set_account_image_priority,
+            set_account_image_max_concurrency,
+            set_account_min_weekly_left,
             sync_accounts_proxy_from_cpm,
             set_account_rotation,
             i18n::set_app_locale,
@@ -7172,6 +7377,7 @@ pub fn run() {
             open_codex_terminal,
             oauth_server::start_oauth_login,
             oauth_server::cancel_oauth_login,
+            oauth_server::open_oauth_url_in_proxied_chrome,
             oauth_server::submit_oauth_callback,
             oauth_server::copy_to_clipboard,
             antigravity::flow::start_antigravity_oauth_login,
@@ -7339,6 +7545,9 @@ mod tests {
             proxy_error_streak: 0,
             last_proxy_error_at: None,
             last_proxy_error: None,
+            image_priority: 0,
+            image_max_concurrency: None,
+            min_weekly_left_pct: None,
         }
     }
 
@@ -7823,6 +8032,9 @@ mod tests {
             proxy_error_streak: 2,
             last_proxy_error_at: Some(1_797_474_200),
             last_proxy_error: Some("TLS handshake EOF".into()),
+            image_priority: 10,
+            image_max_concurrency: Some(2),
+            min_weekly_left_pct: Some(10),
             antigravity_model_quotas: None,
             window_priming: None,
             is_banned: false,

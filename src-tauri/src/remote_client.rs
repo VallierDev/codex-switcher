@@ -362,6 +362,12 @@ pub struct RemoteQuotaEntry {
     #[serde(default)]
     pub last_proxy_error: Option<String>,
     #[serde(default)]
+    pub image_priority: i32,
+    #[serde(default)]
+    pub image_max_concurrency: Option<u32>,
+    #[serde(default)]
+    pub min_weekly_left_pct: Option<u32>,
+    #[serde(default)]
     pub antigravity_model_quotas: Option<Value>,
     #[serde(default)]
     pub window_priming: Option<crate::account::WindowPrimingState>,
@@ -1087,6 +1093,88 @@ pub async fn set_proxy_node(
         .post(format!("{}/accounts/{}/proxy-node", trim_url(base_url), id))
         .header(AUTH_HEADER, secret)
         .json(&serde_json::json!({ "node": node }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub async fn set_image_priority(
+    base_url: &str,
+    secret: &str,
+    id: &str,
+    priority: i32,
+) -> Result<(), String> {
+    client()?
+        .post(format!("{}/accounts/{}/image-priority", trim_url(base_url), id))
+        .header(AUTH_HEADER, secret)
+        .json(&serde_json::json!({ "priority": priority }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub async fn set_image_max_concurrency(
+    base_url: &str,
+    secret: &str,
+    id: &str,
+    max_concurrency: Option<u32>,
+) -> Result<(), String> {
+    client()?
+        .post(format!(
+            "{}/accounts/{}/image-max-concurrency",
+            trim_url(base_url),
+            id
+        ))
+        .header(AUTH_HEADER, secret)
+        .json(&serde_json::json!({ "max_concurrency": max_concurrency }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub async fn set_min_weekly_left(
+    base_url: &str,
+    secret: &str,
+    id: &str,
+    min_weekly_left_pct: Option<u32>,
+) -> Result<(), String> {
+    client()?
+        .post(format!(
+            "{}/accounts/{}/min-weekly-left",
+            trim_url(base_url),
+            id
+        ))
+        .header(AUTH_HEADER, secret)
+        .json(&serde_json::json!({ "min_weekly_left_pct": min_weekly_left_pct }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub async fn clear_image_limit(
+    base_url: &str,
+    secret: &str,
+    id: &str,
+) -> Result<(), String> {
+    client()?
+        .post(format!(
+            "{}/accounts/{}/clear-image-limit",
+            trim_url(base_url),
+            id
+        ))
+        .header(AUTH_HEADER, secret)
         .send()
         .await
         .map_err(|e| e.to_string())?

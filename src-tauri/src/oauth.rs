@@ -78,6 +78,16 @@ pub async fn exchange_code(
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<TokenResponse, String> {
+    exchange_code_with_proxy(code, redirect_uri, code_verifier, None).await
+}
+
+/// 使用授权码交换访问令牌；指定 `proxy_node` 时走该独立出口节点（fail-closed），避免首次换码裸连。
+pub async fn exchange_code_with_proxy(
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+    proxy_node: Option<&str>,
+) -> Result<TokenResponse, String> {
     // 官方格式: 手动拼接字符串
     let body = format!(
         "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
@@ -87,7 +97,23 @@ pub async fn exchange_code(
         urlencoding::encode(code_verifier)
     );
 
-    let response = token_client()
+    let client = match proxy_node.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(node) => {
+            let proxy_url = crate::proxy_nodes::proxy_url_for(node)
+                .ok_or_else(|| format!("选定的出口节点 {node} 不在本地节点表（fail-closed）"))?;
+            let proxy = reqwest::Proxy::all(&proxy_url)
+                .map_err(|e| format!("构造节点代理 {node} ({proxy_url}) 失败: {e}"))?;
+            reqwest::Client::builder()
+                .proxy(proxy)
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(20))
+                .build()
+                .map_err(|e| format!("创建节点 HTTP 客户端失败: {e}"))?
+        }
+        None => token_client().clone(),
+    };
+
+    let response = client
         .post(TOKEN_URL)
         .header("Content-Type", "application/x-www-form-urlencoded")
         // 真 codex 的 token 请求走 default_client，必带 originator + UA；对齐之。

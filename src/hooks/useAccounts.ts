@@ -144,6 +144,9 @@ export interface Account {
     proxy_error_streak?: number;
     last_proxy_error_at?: number | null;
     last_proxy_error?: string | null;
+    image_priority?: number;
+    image_max_concurrency?: number | null;
+    min_weekly_left_pct?: number | null;
 }
 
 /** 解析有效 kind：与 Rust 端 `Account::effective_kind()` 行为一致
@@ -334,11 +337,25 @@ export function useAccounts() {
         }
     }, []);
 
-    // 完成 OAuth 登录
-    const finalizeOAuthLogin = useCallback(async (code: string) => {
+    // 完成 OAuth 登录（支持预选独立出口节点、生图优先级和切号开关）
+    const finalizeOAuthLogin = useCallback(async (
+        code: string,
+        options?: {
+            proxyNode?: string | null;
+            imagePriority?: number;
+            textAutoSwitchEnabled?: boolean;
+            imageAutoSwitchEnabled?: boolean;
+        }
+    ) => {
         try {
             setError(null);
-            const account = await invoke<Account>('finalize_oauth_login', { code });
+            const account = await invoke<Account>('finalize_oauth_login', {
+                code,
+                proxyNode: options?.proxyNode || null,
+                imagePriority: options?.imagePriority ?? 0,
+                textAutoSwitchEnabled: options?.textAutoSwitchEnabled ?? false,
+                imageAutoSwitchEnabled: options?.imageAutoSwitchEnabled ?? false,
+            });
             await loadData();
             return account;
         } catch (err) {
