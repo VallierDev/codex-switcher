@@ -574,6 +574,9 @@ pub struct Account {
     /// 单号周限额保底百分比（None 或 0 = 不预留；如 10 = 周限额剩余 <= 10% 时自动暂停该号生图和常规切号，把最后 10% 留给网页端）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_weekly_left_pct: Option<u32>,
+    /// 模型真伪检测的最近结论（见 `model_integrity`）；None = 从未检测
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_integrity: Option<crate::model_integrity::ModelIntegrity>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -1641,6 +1644,7 @@ impl AccountStore {
             image_priority: 0,
             image_max_concurrency: None,
             min_weekly_left_pct: None,
+            model_integrity: None,
         };
 
         self.accounts.insert(id.clone(), account.clone());
@@ -1724,6 +1728,7 @@ impl AccountStore {
             image_priority: 0,
             image_max_concurrency: None,
             min_weekly_left_pct: None,
+            model_integrity: None,
         };
 
         self.accounts.insert(id.clone(), account.clone());
@@ -1789,6 +1794,7 @@ impl AccountStore {
             image_priority: 0,
             image_max_concurrency: None,
             min_weekly_left_pct: None,
+            model_integrity: None,
         };
 
         self.accounts.insert(id, account.clone());

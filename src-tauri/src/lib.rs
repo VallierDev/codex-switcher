@@ -40,6 +40,7 @@ mod i18n;
 mod ide_control;
 pub mod kimi_quota;
 pub mod mailbox;
+pub mod model_integrity;
 pub mod oauth;
 mod oauth_server;
 pub mod otp_login;
@@ -291,6 +292,26 @@ async fn set_account_proxy_node(
         remote_client::set_proxy_node(&base, &config.3, &id, normalized.as_deref()).await?;
     }
     Ok(updated_ids)
+}
+
+/// 手动检测该账号的旗舰模型是否被静默换成 luna。
+/// 没得出结论（限额 / 登录失效 / 网络）时返回错误，保留原有标记不动。
+#[tauri::command]
+async fn check_model_integrity(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<model_integrity::IntegrityStatus, String> {
+    use model_integrity::{IntegrityStatus, ProbeOutcome};
+    let (token, chatgpt_id) =
+        resolve_account_access_token(&state, &id, "模型检测仅适用于 ChatGPT 订阅账号").await?;
+    let (status, detail) = match model_integrity::probe(&id, &token, chatgpt_id.as_deref()).await {
+        ProbeOutcome::Genuine => (IntegrityStatus::Genuine, "音频探测通过"),
+        ProbeOutcome::Downgraded => (IntegrityStatus::Downgraded, "音频探测被拒绝"),
+        ProbeOutcome::Inconclusive(why) => return Err(why),
+    };
+    model_integrity::record(&state.store, Some(&app), &id, status, model_integrity::PROBE_MODEL, detail);
+    Ok(status)
 }
 
 #[tauri::command]
@@ -2918,6 +2939,7 @@ fn apply_remote_routing_entries(
                 acc.min_weekly_left_pct = e.min_weekly_left_pct;
                 dirty = true;
             }
+            dirty |= model_integrity::merge_newer(&mut acc.model_integrity, e.model_integrity.as_ref());
             if acc.is_banned != e.is_banned {
                 acc.is_banned = e.is_banned;
                 dirty = true;
@@ -3177,6 +3199,7 @@ pub fn start_quota_refresh(
                                                     acc.image_priority = e.image_priority;
                                                     acc.image_max_concurrency = e.image_max_concurrency;
                                                     acc.min_weekly_left_pct = e.min_weekly_left_pct;
+                                                    model_integrity::merge_newer(&mut acc.model_integrity, e.model_integrity.as_ref());
                                                     acc.is_banned = e.is_banned;
                                                     acc.is_token_invalid = e.is_token_invalid;
                                                     acc.is_logged_out = e.is_logged_out;
@@ -7338,6 +7361,7 @@ pub fn run() {
             list_proxy_nodes,
             set_account_proxy_node,
             set_account_image_priority,
+            check_model_integrity,
             set_account_image_max_concurrency,
             set_account_min_weekly_left,
             sync_accounts_proxy_from_cpm,
@@ -7548,6 +7572,7 @@ mod tests {
             image_priority: 0,
             image_max_concurrency: None,
             min_weekly_left_pct: None,
+            model_integrity: None,
         }
     }
 
@@ -8035,6 +8060,7 @@ mod tests {
             image_priority: 10,
             image_max_concurrency: Some(2),
             min_weekly_left_pct: Some(10),
+            model_integrity: None,
             antigravity_model_quotas: None,
             window_priming: None,
             is_banned: false,

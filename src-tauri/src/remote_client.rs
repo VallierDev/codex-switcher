@@ -377,6 +377,8 @@ pub struct RemoteQuotaEntry {
     pub is_token_invalid: bool,
     #[serde(default)]
     pub is_logged_out: bool,
+    #[serde(default)]
+    pub model_integrity: Option<crate::model_integrity::ModelIntegrity>,
 }
 
 fn client() -> Result<Client, String> {

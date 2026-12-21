@@ -597,6 +597,7 @@ fn handle_list_quota(state: &ApiState) -> Response<ResponseBody> {
                 "image_priority": a.image_priority,
                 "image_max_concurrency": a.image_max_concurrency,
                 "min_weekly_left_pct": a.min_weekly_left_pct,
+                "model_integrity": a.model_integrity,
             })
         })
         .collect();
@@ -1122,6 +1123,10 @@ async fn handle_upsert(state: &ApiState, req: Request<Incoming>) -> Response<Res
                 if to_write.min_weekly_left_pct.is_none() && old.min_weekly_left_pct.is_some() {
                     to_write.min_weekly_left_pct = old.min_weekly_left_pct;
                 }
+                crate::model_integrity::merge_newer(
+                    &mut to_write.model_integrity,
+                    old.model_integrity.as_ref(),
+                );
                 if to_write.proxy_error_streak == 0
                     && old.proxy_error_streak > 0
                     && to_write.proxy_node == old.proxy_node

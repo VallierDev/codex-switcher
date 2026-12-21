@@ -4132,6 +4132,13 @@ async fn handle_chat_inbound(
                 streaks.ok(&account_id);
             }
             clear_text_empty_response(&state.store, Some(&state.app_handle), &account_id);
+            crate::model_integrity::observe(
+                &state.store,
+                Some(&state.app_handle),
+                &account_id,
+                &request_model(&body_bytes).unwrap_or_default(),
+                resp_headers.contains_key(crate::model_integrity::MARKER),
+            );
             chat_resp = parsed;
             break;
         }
@@ -8538,6 +8545,17 @@ fn build_stream_response_from_parts(
 
     let usage_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
 
+    if let (Some(ctx), Some(aff)) = (&turn_state_ctx, &affinity_ctx) {
+        if status == reqwest::StatusCode::OK {
+            crate::model_integrity::observe(
+                &aff.store,
+                aff.app_handle.as_ref(),
+                &aff.account_id,
+                &ctx.model,
+                headers.contains_key(crate::model_integrity::MARKER),
+            );
+        }
+    }
     if let Some(ctx) = &turn_state_ctx {
         if let Some(value) = headers
             .get("x-codex-turn-state")
@@ -9936,6 +9954,7 @@ async fn bridge_websockets<S1, S2>(
         resend_disabled: state.store.lock().is_ok_and(|s| !s.settings.ws_overload_resend),
         ..WsOverloadRetry::default()
     });
+    let integrity_turn = Mutex::new(crate::model_integrity::WsTurn::default());
     let throttle_account_id = socket_account_id.clone();
     let ws_identity = client_identity_for_account(&state, socket_account_id.as_deref());
 
@@ -9947,6 +9966,9 @@ async fn bridge_websockets<S1, S2>(
                 if let tungstenite::Message::Text(ref text) = message {
                     if let Some((model, session)) = crate::concurrency::ws_create_info(text) {
                         crate::concurrency::ws_turn_begin(Some(&model), session.as_deref());
+                        if let Ok(mut turn) = integrity_turn.lock() {
+                            turn.on_create(&model);
+                        }
                         if let Some(id) = socket_account_id.as_deref() {
                             throttle_account(&state, id).await;
                         }
@@ -10005,6 +10027,9 @@ async fn bridge_websockets<S1, S2>(
                     if let tungstenite::Message::Text(ref t) = msg {
                         if let Some((model, session)) = crate::concurrency::ws_create_info(t) {
                             crate::concurrency::ws_turn_begin(Some(&model), session.as_deref());
+                            if let Ok(mut turn) = integrity_turn.lock() {
+                                turn.on_create(&model);
+                            }
                             if let Some(id) = throttle_account_id.as_deref() {
                                 throttle_account(&state, id).await;
                             }
@@ -10098,6 +10123,16 @@ async fn bridge_websockets<S1, S2>(
                     // 提取 response 状态：仅扫描 Text 帧关键事件
                     if let tungstenite::Message::Text(ref t) = msg {
                         crate::concurrency::ws_upstream_text(t);
+                        let observed = integrity_turn.lock().ok().and_then(|mut turn| turn.on_upstream(t));
+                        if let (Some((model, marker)), Some(id)) = (observed, socket_account_id.as_deref()) {
+                            crate::model_integrity::observe(
+                                &state_clone.store,
+                                Some(&state_clone.app_handle),
+                                id,
+                                &model,
+                                marker,
+                            );
+                        }
                         if response_id.is_none() && t.contains("\"response.created\"") {
                             // 从 JSON 抽 response.id，失败也不影响主流程
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
@@ -13136,6 +13171,7 @@ mod tests {
             image_priority: 0,
             image_max_concurrency: None,
             min_weekly_left_pct: None,
+            model_integrity: None,
         };
         s.accounts.insert("a".into(), acc);
         let store = Arc::new(Mutex::new(s));

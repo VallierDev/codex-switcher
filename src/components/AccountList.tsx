@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { Zap, RefreshCw, ArrowLeftRight, Trash2, Clock, UploadCloud, Plus, Gauge, UserPlus, LockKeyhole } from 'lucide-react';
+import { Zap, RefreshCw, ArrowLeftRight, Trash2, Clock, UploadCloud, Plus, Gauge, UserPlus, LockKeyhole, ScanSearch } from 'lucide-react';
 import { Account, AppSettings, LunaReserveWindow, RelayUsageCache, SparkWindows, effectiveKind } from '../hooks/useAccounts';
 import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
@@ -390,6 +390,22 @@ export function AccountList({
             setTimeout(() => setPushToast(null), 5000);
         } finally {
             setProxyBusy(prev => { const next = new Set(prev); next.delete(id); return next; });
+        }
+    };
+    const [integrityBusy, setIntegrityBusy] = useState<Set<string>>(new Set());
+    const checkModelIntegrity = async (id: string, name: string) => {
+        setIntegrityBusy(prev => new Set(prev).add(id));
+        try {
+            const status = await invoke<'genuine' | 'downgraded'>('check_model_integrity', { id });
+            setPushToast(status === 'downgraded'
+                ? { type: 'error', text: `${name}：模型已被降级为 luna` }
+                : { type: 'success', text: `${name}：模型正常，是真 6.3-astra` });
+            await onRefreshComplete?.();
+        } catch (error) {
+            setPushToast({ type: 'error', text: `${name}：模型检测未得出结论：${String(error)}` });
+        } finally {
+            setTimeout(() => setPushToast(null), 6000);
+            setIntegrityBusy(prev => { const next = new Set(prev); next.delete(id); return next; });
         }
     };
     const setImagePriority = async (id: string, priority: number) => {
@@ -1324,7 +1340,7 @@ export function AccountList({
                         const primingLabel = primeMode === 'weekly' ? '7D' : '5H';
 
                         return (
-                            <div key={acc.id} className={`account-row ${isCurrent || isAntigravityCurrent || relayCurrent.isCurrent ? 'current' : ''} ${selectedIds.has(acc.id) ? 'selected' : ''} ${isBanned ? 'banned' : isLoggedOut ? 'logged-out' : isInvalid ? 'expired' : ''}`}>
+                            <div key={acc.id} className={`account-row ${isCurrent || isAntigravityCurrent || relayCurrent.isCurrent ? 'current' : ''} ${selectedIds.has(acc.id) ? 'selected' : ''} ${isBanned ? 'banned' : isLoggedOut ? 'logged-out' : isInvalid ? 'expired' : acc.model_integrity?.status === 'downgraded' ? 'downgraded' : ''}`}>
                                 <div className="col-checkbox">
                                     <input type="checkbox" className="custom-checkbox" checked={selectedIds.has(acc.id)} onChange={() => { const s = new Set(selectedIds); s.has(acc.id) ? s.delete(acc.id) : s.add(acc.id); setSelectedIds(s); }} />
                                 </div>
@@ -1406,6 +1422,16 @@ export function AccountList({
                                                     }}
                                                     title={`被动监测到连续 ${streak} 次空响应（HTTP 200 但 0 输出）${at ? `，最近于 ${at}` : ''}；连续 2 次会自动关闭常规切号，收到正常回复后自动清除`}
                                                 >{streak > 1 ? `🚫 疑似风控（空响应 ×${streak}）` : '🚫 疑似风控（空响应）'}</span>
+                                            );
+                                        })()}
+                                        {kind === 'chatgpt_oauth' && acc.model_integrity && acc.model_integrity.status !== 'genuine' && (() => {
+                                            const { status, model, checked_at, detail } = acc.model_integrity;
+                                            const at = new Date(checked_at * 1000).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+                                            return (
+                                                <span
+                                                    className={`badge model-integrity ${status}`}
+                                                    title={`检测模型 ${model}，检测于 ${at}：${detail ?? ''}`}
+                                                >{status === 'downgraded' ? '⛔ 模型已降级（luna）' : '⚠️ 疑似模型降级'}</span>
                                             );
                                         })()}
                                         {kind === 'chatgpt_oauth' && (acc.proxy_error_streak ?? 0) >= 1 && (() => {
@@ -1770,6 +1796,15 @@ export function AccountList({
                                             aria-label={settings.priority_account_id === acc.id ? '取消优先使用' : '优先使用'}
                                             title={settings.priority_account_id === acc.id ? '取消优先使用' : '优先消耗此账号的套餐额度，耗尽或失效后恢复默认顺序'}
                                         ><LockKeyhole size={14} /></button>
+                                    )}
+                                    {kind === 'chatgpt_oauth' && (usage?.plan_type ?? acc.cached_quota?.plan_type ?? '').toLowerCase() !== 'free' && (
+                                        <button
+                                            className="action-btn"
+                                            onClick={() => checkModelIntegrity(acc.id, acc.name)}
+                                            disabled={integrityBusy.has(acc.id)}
+                                            aria-label="检测模型真伪"
+                                            title="检测模型真伪：发一次极短的音频请求，确认 6.3-astra 没有被换成 luna"
+                                        ><ScanSearch size={14} className={integrityBusy.has(acc.id) ? 'spinning' : ''} /></button>
                                     )}
                                     <button className="action-btn refresh" onClick={() => handleRefreshOne(acc.id)} disabled={isRefreshing} title={kind === 'antigravity_oauth' ? '刷新模型额度' : '刷新'}><RefreshCw size={14} className={isRefreshing ? 'spinning' : ''} /></button>
                                     {settings.remote_mode === 'client' && effectiveKind(acc) !== 'antigravity_oauth' && (

@@ -617,6 +617,28 @@
     border-left: 3px solid #ef4444;
 }
 
+.account-row.downgraded {
+    background: rgba(239, 68, 68, 0.16);
+    border-left: 3px solid #ef4444;
+}
+
+.badge.model-integrity {
+    font-weight: 600;
+    text-transform: none;
+}
+
+.badge.model-integrity.downgraded {
+    background: #dc2626;
+    color: #fff;
+    border: 1px solid #ef4444;
+}
+
+.badge.model-integrity.suspected {
+    background: rgba(245, 158, 11, 0.22);
+    color: #fcd34d;
+    border: 1px solid rgba(245, 158, 11, 0.55);
+}
+
 .account-row.banned {
     background: rgba(249, 115, 22, 0.08);
     border-left: 3px solid #f97316;

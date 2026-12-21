@@ -147,6 +147,15 @@ export interface Account {
     image_priority?: number;
     image_max_concurrency?: number | null;
     min_weekly_left_pct?: number | null;
+    /** 旗舰模型是否被上游静默换成 luna 的最近检测结论 */
+    model_integrity?: ModelIntegrity | null;
+}
+
+export interface ModelIntegrity {
+    status: 'genuine' | 'suspected' | 'downgraded';
+    model: string;
+    checked_at: number;
+    detail?: string;
 }
 
 /** 解析有效 kind：与 Rust 端 `Account::effective_kind()` 行为一致
