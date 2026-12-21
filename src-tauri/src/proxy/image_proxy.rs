@@ -57,7 +57,7 @@ pub(super) struct ImageLimits {
     #[serde(skip)]
     proxy_cooldowns: BTreeMap<String, i64>,
     #[serde(skip)]
-    recent_failures: BTreeMap<String, u32>,
+    recent_failures: BTreeMap<String, (u32, i64)>,
     #[serde(skip)]
     in_flight: BTreeMap<String, usize>,
 }
@@ -325,12 +325,23 @@ impl ImageLimits {
         if until > *entry {
             *entry = until;
         }
-        self.record_failure(id);
+        let count = self.failures(id, now).saturating_add(1);
+        self.recent_failures.insert(id.to_string(), (count, now));
     }
 
-    fn record_failure(&mut self, id: &str) {
-        let entry = self.recent_failures.entry(id.to_string()).or_insert(0);
-        *entry = entry.saturating_add(1);
+    /// Failures rank an account last, and only a success clears them. They must also expire:
+    /// a last-ranked account gets no requests, so it could never succeed its way back in.
+    fn failures(&self, id: &str, now: i64) -> u32 {
+        self.recent_failures
+            .get(id)
+            .filter(|(_, at)| now - at < 2 * PROXY_CONNECT_COOLDOWN_SECS)
+            .map_or(0, |(count, _)| *count)
+    }
+
+    /// The account moved to another exit node; the old node's failures say nothing about it.
+    pub(super) fn clear_node_failures(&mut self, id: &str) {
+        self.proxy_cooldowns.remove(id);
+        self.recent_failures.remove(id);
     }
 
     fn record(&mut self, id: &str, body: &[u8], headers: &reqwest::header::HeaderMap, now: i64) {
@@ -603,7 +614,7 @@ impl ImageLimits {
         max_concurrency: Option<u32>,
         now: i64,
     ) -> (u32, u8, i32, u8, i64, u32, u32, usize, u64) {
-        let failures = self.recent_failures.get(id).copied().unwrap_or(0);
+        let failures = self.failures(id, now);
         let expiring_reset = self.expiring_soon_reset_at(id, now);
         let expiring_soon = u8::from(expiring_reset.is_none());
         let expiring_order = expiring_reset.unwrap_or(0);
@@ -2384,6 +2395,25 @@ mod tests {
             select_balanced(&limits, &ids, &HashSet::new(), now + 303).as_deref(),
             Some("bad")
         );
+    }
+
+    #[test]
+    fn node_failures_expire_and_are_dropped_when_the_node_changes() {
+        let mut limits = ImageLimits::default();
+        let ids: Vec<String> = vec!["a".into(), "b".into()];
+        let now = 1_000_000;
+        // "b" has generated more, so a healthy "a" is preferred.
+        limits.record_success("b", 5, now);
+        let pick = |l: &ImageLimits, t| select(l, &ids, &HashSet::new(), t).unwrap();
+        assert_eq!(pick(&limits, now), "a");
+
+        limits.record_proxy_cooldown("a", now, PROXY_CONNECT_COOLDOWN_SECS);
+        assert_eq!(pick(&limits, now + 1), "b");
+        assert_eq!(pick(&limits, now + PROXY_CONNECT_COOLDOWN_SECS + 1), "b");
+        assert_eq!(pick(&limits, now + 2 * PROXY_CONNECT_COOLDOWN_SECS + 1), "a");
+
+        limits.clear_node_failures("a");
+        assert_eq!(pick(&limits, now + 1), "a");
     }
 
     #[test]

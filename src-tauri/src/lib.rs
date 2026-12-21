@@ -274,6 +274,9 @@ async fn set_account_proxy_node(
     node: Option<String>,
 ) -> Result<Vec<String>, String> {
     let normalized = node.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(node) = normalized.as_deref().filter(|n| proxy_nodes::is_disallowed_proxy_node(n)) {
+        proxy_nodes::required_port_for(node)?;
+    }
     let (updated_ids, config) = {
         let mut s = state.store.lock().map_err(|e| e.to_string())?;
         let updated_ids = s.set_proxy_node_for_account(&id, normalized.clone())?;
@@ -286,6 +289,7 @@ async fn set_account_proxy_node(
         );
         (updated_ids, cfg)
     };
+    proxy::clear_image_node_failures(&updated_ids);
     let _ = app.emit("accounts-updated", ());
     if config.0 == "client" && !config.3.is_empty() {
         let base = remote_client::resolve_base_url(&config.1, &config.2).await?;
@@ -4708,7 +4712,8 @@ fn sh_quote(value: &str) -> String {
 /// inherited from the user's shell.
 fn codex_terminal_script(codex_home: &str, bridge_port: u16, name: &str, node: &str, exit: &str) -> String {
     let proxy = format!("http://127.0.0.1:{bridge_port}");
-    let mut script = format!("export CODEX_HOME={}\n", sh_quote(codex_home));
+    // Terminal runs this through a login shell, so PATH already has codex.
+    let mut script = format!("#!/bin/sh\ncd ~\nexport CODEX_HOME={}\n", sh_quote(codex_home));
     for key in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "WSS_PROXY", "WS_PROXY"] {
         script += &format!("export {key}={proxy} {}={proxy}\n", key.to_ascii_lowercase());
     }
@@ -4786,25 +4791,33 @@ async fn open_codex_terminal(state: State<'_, AppState>, id: String) -> Result<S
     // 默认 openai provider，不设 model_provider = 不走 switcher proxy
     std::fs::write(home.join("config.toml"), codex_terminal_default_config())
         .map_err(|e| format!("写 config.toml 失败: {}", e))?;
-    let script_path = home.join("launch.sh");
+    let script_path = home.join("launch.command");
     std::fs::write(
         &script_path,
         codex_terminal_script(&home.to_string_lossy(), bridge_port, &name, &node, &exit),
     )
     .map_err(|e| format!("写启动脚本失败: {}", e))?;
+    let _ = std::fs::remove_file(home.join("launch.sh"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("写启动脚本失败: {}", e))?;
+    }
 
-    // 开 Terminal.app 跑 codex（登录 shell 有 PATH，能找到 codex）
-    let command = format!("sh {}", sh_quote(&script_path.to_string_lossy()))
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    let script = format!(
-        "tell application \"Terminal\"\nactivate\ndo script \"{command}\"\nend tell"
-    );
-    Command::new("osascript")
-        .arg("-e")
-        .arg(&script)
-        .spawn()
+    // Opening a .command file needs no Automation permission. Scripting Terminal does, and
+    // macOS drops that grant whenever the app's signature changes, i.e. on every update.
+    let opened = Command::new("open")
+        .args(["-a", "Terminal"])
+        .arg(&script_path)
+        .output()
         .map_err(|e| format!("打开 Terminal 失败: {}", e))?;
+    if !opened.status.success() {
+        return Err(format!(
+            "打开 Terminal 失败: {}",
+            String::from_utf8_lossy(&opened.stderr).trim()
+        ));
+    }
 
     Ok(format!("已为 {name} 打开 codex 终端（出口 {node} · {exit}）"))
 }

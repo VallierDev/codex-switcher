@@ -971,6 +971,21 @@ fn codex_switcher_home_dir() -> PathBuf {
     dirs::home_dir().expect("无法获取用户目录")
 }
 
+/// In client/solo mode the Server is the only one allowed to rotate refresh tokens. They are
+/// single-use, so a codex that refreshes from `~/.codex/auth.json` would log the Server out.
+static SERVER_OWNS_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// codex needs the field present; with a live access token it never uses it. The client sync
+/// loop rewrites the file with the Server's latest access token well before it expires.
+fn withhold_disk_refresh_token(auth: &mut Value) {
+    if let Some(rt) = auth.pointer_mut("/tokens/refresh_token") {
+        *rt = "".into();
+    }
+    if let Some(obj) = auth.as_object_mut() {
+        obj.remove("refresh_token");
+    }
+}
+
 impl AccountStore {
     /// 配置文件路径
     pub fn config_path() -> PathBuf {
@@ -1032,6 +1047,7 @@ impl AccountStore {
         if crate::relay_catalog::ensure_currents(&mut store) {
             let _ = store.save();
         }
+        store.publish_refresh_owner();
         crate::proxy_nodes::sync_account_bindings(&store.accounts);
 
         store
@@ -1488,9 +1504,15 @@ impl AccountStore {
             serde_json::to_string_pretty(self).map_err(|e| format!("序列化失败: {}", e))?;
 
         write_text_secure(&path, &content)?;
+        self.publish_refresh_owner();
         crate::proxy_nodes::sync_account_bindings(&self.accounts);
 
         Ok(())
+    }
+
+    fn publish_refresh_owner(&self) {
+        let server_owns = matches!(self.settings.remote_mode.as_str(), "client" | "solo");
+        SERVER_OWNS_REFRESH.store(server_owns, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// 读取当前 Codex auth.json
@@ -1566,7 +1588,10 @@ impl AccountStore {
             ensure_private_dir_permissions(parent)?;
         }
 
-        let auth = Self::normalize_codex_auth_for_disk(auth);
+        let mut auth = Self::normalize_codex_auth_for_disk(auth);
+        if SERVER_OWNS_REFRESH.load(std::sync::atomic::Ordering::Relaxed) {
+            withhold_disk_refresh_token(&mut auth);
+        }
         let content =
             serde_json::to_string_pretty(&auth).map_err(|e| format!("序列化失败: {}", e))?;
 
@@ -2565,7 +2590,12 @@ impl AccountStore {
         if let Some(rt) = fallback_rt.as_deref() {
             if let Some(obj) = auth_json.as_object_mut() {
                 if let Some(tokens_obj) = obj.get_mut("tokens").and_then(|v| v.as_object_mut()) {
-                    if tokens_obj.get("refresh_token").is_none() {
+                    // "" is what we write to disk in client mode; it must not wipe the store's.
+                    let missing = tokens_obj
+                        .get("refresh_token")
+                        .and_then(|v| v.as_str())
+                        .map_or(true, |v| v.trim().is_empty());
+                    if missing {
                         tokens_obj.insert("refresh_token".to_string(), serde_json::json!(rt));
                     }
                 }
@@ -2828,6 +2858,23 @@ mod tests {
 
         let changed = store.sync_account_from_auth_json(&account.id, external);
         assert!(!changed, "email mismatch must reject sync");
+    }
+
+    #[test]
+    fn withheld_disk_auth_never_wipes_the_stored_refresh_token() {
+        let mut store = AccountStore::default();
+        let auth = auth_with_identity("a@example.com", "acct-1", "rt-real");
+        let id = store.add_account("a@example.com".to_string(), auth.clone(), None).id;
+
+        let mut disk = auth;
+        super::withhold_disk_refresh_token(&mut disk);
+        assert!(!disk.to_string().contains("rt-real"));
+        assert_eq!(disk["tokens"]["refresh_token"], "");
+
+        assert!(store.sync_account_from_auth_json(&id, disk));
+        let account = &store.accounts[&id];
+        assert_eq!(account.refresh_token.as_deref(), Some("rt-real"));
+        assert_eq!(account.auth_json["tokens"]["refresh_token"], "rt-real");
     }
 
     #[test]

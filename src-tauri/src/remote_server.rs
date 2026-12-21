@@ -377,6 +377,12 @@ async fn route(
                         Ok(p) => p,
                         Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
                     };
+                    // An unusable node would fail closed on every request of this account.
+                    if let Some(node) = patch.node.as_deref().filter(|n| !n.trim().is_empty()) {
+                        if let Err(e) = crate::proxy_nodes::required_port_for(node) {
+                            return json_resp(StatusCode::BAD_REQUEST, json!({"error": e}));
+                        }
+                    }
                     let mut store = match state.store.lock() {
                         Ok(s) => s,
                         Err(e) => return err_resp(e.to_string()),
@@ -387,6 +393,7 @@ async fn route(
                     };
                     let saved = store.save();
                     drop(store);
+                    crate::proxy::clear_image_node_failures(&updated_ids);
                     let _ = state.app_handle.emit("accounts-updated", ());
                     return match saved {
                         Ok(()) => json_resp(StatusCode::OK, json!({"ok": true, "updated_ids": updated_ids})),

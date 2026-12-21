@@ -381,6 +381,16 @@ pub(crate) fn image_quota_snapshot() -> serde_json::Value {
         .unwrap_or_else(|| image_proxy::ImageLimits::load().snapshot(Utc::now().timestamp()))
 }
 
+pub(crate) fn clear_image_node_failures(account_ids: &[String]) {
+    let state = ACTIVE_PROXY_STATE.lock().ok().and_then(|guard| guard.as_ref()?.upgrade());
+    let Some(state) = state else { return };
+    if let Ok(mut limits) = state.image_limits.lock() {
+        for id in account_ids {
+            limits.clear_node_failures(id);
+        }
+    };
+}
+
 pub(crate) fn clear_account_image_limit(account_id: &str) -> bool {
     let state = ACTIVE_PROXY_STATE.lock().ok().and_then(|guard| guard.as_ref()?.upgrade());
     if let Some(state) = state {
