@@ -24,7 +24,7 @@ impl RotationPrefs {
 }
 pub async fn set_rotation(base:&str,secret:&str,id:&str,pool:&str,enabled:bool)->Result<RotationPrefs,String> {
     client()?.post(format!("{}/accounts/{}/rotation",trim_url(base),id)).header(AUTH_HEADER,secret)
-        .json(&serde_json::json!({"pool":pool,"enabled":enabled})).send().await.map_err(|e|e.to_string())?
+        .json(&serde_json::json!({"pool":pool,"enabled":enabled})).send_to(base).await.map_err(|e|e.to_string())?
         .error_for_status().map_err(|e|e.to_string())?.json().await.map_err(|e|e.to_string())
 }
 
@@ -57,11 +57,16 @@ pub async fn fetch_image_history_best(primary:&str,fallback:&str,secret:&str,day
 
 pub async fn fetch_image_quota(base_url: &str, secret: &str) -> Result<Value, String> {
     let response = client()?.get(format!("{}/image-quotas", trim_url(base_url)))
-        .header(AUTH_HEADER, secret).send().await.map_err(|e| e.to_string())?;
+        .header(AUTH_HEADER, secret).send_to(base_url).await.map_err(|e| e.to_string())?;
     response.error_for_status().map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())
 }
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 const PROBE_TIMEOUT_SECS: u64 = 2;
+// Without a separate connect limit, an address that silently drops packets only fails
+// at the total timeout, where it looks the same as a slow Server. Looser than the
+// probe (which has to finish a whole request in 2s), and short enough to fire inside
+// the 5s/12s limits callers wrap around these requests.
+const CONNECT_TIMEOUT_SECS: u64 = 3;
 // 之前 60s：每分钟一次重探，破网情况下每分钟烧一次 2s LAN timeout（即便已经知道 LAN
 // 不通）。300s 折衷：缓存命中率高得多，路径切换（家 LAN 回到办公室 WiFi）也只要等 5 min。
 const CACHE_TTL_SECS: u64 = 300;
@@ -98,6 +103,40 @@ fn set_cached_url(url: &str) {
 pub fn invalidate_cached_url() {
     if let Ok(mut g) = url_cache().lock() {
         *g = None;
+    }
+}
+
+/// Forget the cached address only while it is still the one that failed: another task
+/// may already have picked a working one.
+fn invalidate_cached_url_if(failed: &str) {
+    if let Ok(mut g) = url_cache().lock() {
+        if g.as_ref().is_some_and(|c| trim_url(&c.url) == trim_url(failed)) {
+            eprintln!("[remote_client] {} 连接失败，作废地址缓存，下次重新探测", failed);
+            *g = None;
+        }
+    }
+}
+
+/// The connection could not be made, or broke before a response arrived. An HTTP error
+/// status is a response, and a timeout after connecting may just be a slow Server.
+fn is_connection_failure(error: &reqwest::Error) -> bool {
+    error.is_connect() || (error.is_request() && !error.is_timeout())
+}
+
+trait SendToServer {
+    /// `send()` for requests to the address chosen by [`resolve_base_url`]. A connection
+    /// failure drops that address from the cache, so the next caller probes again. The
+    /// request itself is never repeated: a POST may have taken effect.
+    async fn send_to(self, base_url: &str) -> reqwest::Result<reqwest::Response>;
+}
+
+impl SendToServer for reqwest::RequestBuilder {
+    async fn send_to(self, base_url: &str) -> reqwest::Result<reqwest::Response> {
+        let result = self.send().await;
+        if result.as_ref().is_err_and(is_connection_failure) {
+            invalidate_cached_url_if(base_url);
+        }
+        result
     }
 }
 
@@ -276,6 +315,7 @@ pub async fn fetch_antigravity_token(
     let url = format!("{}/accounts/{}/antigravity-token", trim_url(base_url), id);
     let client = Client::builder()
         .no_proxy()
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|error| error.to_string())?;
@@ -286,7 +326,7 @@ pub async fn fetch_antigravity_token(
     };
     let response = request
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|error| format!("Server Google token 租约失败: {error}"))?;
     let status = response.status();
@@ -385,6 +425,7 @@ fn client() -> Result<Client, String> {
     // 同 probe()：绕开系统代理，避免 Clash 截走 LAN/ZeroTier 流量。
     Client::builder()
         .no_proxy()
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
         .build()
         .map_err(|e| format!("构建 HTTP client 失败: {}", e))
@@ -399,7 +440,7 @@ pub async fn health(base_url: &str) -> Result<RemoteHealth, String> {
     let url = format!("{}/health", trim_url(base_url));
     let resp = client()?
         .get(&url)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("连接 Server 失败: {}", e))?;
     if !resp.status().is_success() {
@@ -417,7 +458,7 @@ pub async fn test_auth(base_url: &str, secret: &str) -> Result<RemoteHealth, Str
     let resp = client()?
         .get(&url)
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("连接失败: {}", e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -435,7 +476,7 @@ pub async fn list_accounts(base_url: &str, secret: &str) -> Result<Vec<Account>,
     let resp = client()?
         .get(&url)
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("请求失败: {}", e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -460,7 +501,7 @@ pub async fn list_antigravity_accounts(
     let response = client()?
         .get(format!("{}/antigravity/accounts", trim_url(base_url)))
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| e.to_string())?;
     if !response.status().is_success() {
@@ -514,6 +555,7 @@ mod google_mirror_tests {
 
     #[tokio::test]
     async fn forward_address_prefers_primary_and_recovers_from_fallback() {
+        let _cache = address_cache_tests::CACHE.lock().await;
         let (primary, primary_task) = mock_forward_health(200).await;
         let (fallback, fallback_task) = mock_forward_health(200).await;
         let (unhealthy, unhealthy_task) = mock_forward_health(503).await;
@@ -583,6 +625,7 @@ pub async fn upsert_account(
     // 会被截走 → 502 Bad Gateway。同 client() 设置。
     let c = Client::builder()
         .no_proxy()
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(45))
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
@@ -591,7 +634,7 @@ pub async fn upsert_account(
         .header(AUTH_HEADER, secret)
         .header("Content-Type", "application/json")
         .body(serde_json::to_vec(&payload).map_err(|e| e.to_string())?)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("POST 失败: {}", e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -618,13 +661,14 @@ pub async fn complete_antigravity_oauth(
     let url = format!("{}/antigravity/oauth/complete", trim_url(base_url));
     let response = Client::builder()
         .no_proxy()
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?
         .post(url)
         .header(AUTH_HEADER, secret)
         .json(&serde_json::json!({"code": code, "redirect_uri": redirect_uri}))
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("Server Google OAuth 请求失败: {e}"))?;
     let status = response.status();
@@ -650,7 +694,7 @@ pub async fn delete_account(base_url: &str, secret: &str, id: &str) -> Result<()
     let resp = client()?
         .delete(&url)
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("DELETE 失败: {}", e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -670,6 +714,7 @@ pub async fn refresh_antigravity_quota(
 ) -> Result<std::collections::HashMap<String, crate::antigravity::quota::ModelQuota>, String> {
     let response = Client::builder()
         .no_proxy()
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(100))
         .build()
         .map_err(|error| error.to_string())?
@@ -679,7 +724,7 @@ pub async fn refresh_antigravity_quota(
             id
         ))
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|error| format!("Google 额度查询失败: {error}"))?;
     let status = response.status();
@@ -707,7 +752,7 @@ pub async fn fetch_all_quota(
     let resp = client()?
         .get(&url)
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("GET /quotas 失败: {}", e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -750,14 +795,14 @@ pub struct RemoteSwitchOutcome {
 
 pub async fn get_priority(base_url: &str, secret: &str) -> Result<crate::priority_sync::PriorityState, String> {
     client()?.get(format!("{}/routing/priority", trim_url(base_url)))
-        .header(AUTH_HEADER, secret).send().await.map_err(|e| e.to_string())?
+        .header(AUTH_HEADER, secret).send_to(base_url).await.map_err(|e| e.to_string())?
         .error_for_status().map_err(|e| e.to_string())?
         .json().await.map_err(|_| "Server does not support shared priority; update Server first".into())
 }
 
 pub async fn set_priority(base_url: &str, secret: &str, request: &crate::priority_sync::PriorityRequest) -> Result<crate::priority_sync::PriorityState, String> {
     let response = client()?.post(format!("{}/routing/priority", trim_url(base_url)))
-        .header(AUTH_HEADER, secret).json(request).send().await.map_err(|e| e.to_string())?;
+        .header(AUTH_HEADER, secret).json(request).send_to(base_url).await.map_err(|e| e.to_string())?;
     if response.status() == reqwest::StatusCode::CONFLICT {
         return Err("Priority changed on another machine; refresh accounts and retry".into());
     }
@@ -770,7 +815,7 @@ pub async fn fetch_identity(base_url: &str, secret: &str) -> Result<crate::clien
     let resp = client()?
         .get(&url)
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("GET /identity 失败: {}", e))?;
     if !resp.status().is_success() {
@@ -786,7 +831,7 @@ pub async fn get_current(base_url: &str, secret: &str) -> Result<RemoteCurrent, 
     let resp = client()?
         .get(&url)
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("GET /current 失败: {}", e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -813,7 +858,7 @@ pub async fn request_switch(
         .header(AUTH_HEADER, secret)
         .header("Content-Type", "application/json")
         .body(serde_json::to_vec(&body).map_err(|e| e.to_string())?)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("POST /switch 失败: {}", e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -833,7 +878,7 @@ pub async fn list_remote_skills(base_url: &str, secret: &str) -> Result<Vec<Stri
     let resp = client()?
         .get(&url)
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("GET /skills 失败: {}", e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -849,9 +894,9 @@ pub async fn list_remote_skills(base_url: &str, secret: &str) -> Result<Vec<Stri
 
 /// 将一个 skill zip 推送到 Server
 pub async fn download_skills(base_url: &str, secret: &str) -> Result<crate::skills_pull::Bundle, String> {
-    let mut response = Client::builder().no_proxy().timeout(Duration::from_secs(90)).build().map_err(|e| e.to_string())?
+    let mut response = Client::builder().no_proxy().connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS)).timeout(Duration::from_secs(90)).build().map_err(|e| e.to_string())?
         .get(format!("{}/skills/bundle", trim_url(base_url))).header(AUTH_HEADER, secret)
-        .send().await.map_err(|e| e.to_string())?;
+        .send_to(base_url).await.map_err(|e| e.to_string())?;
     if !response.status().is_success() { return Err(format!("Server Skills export returned {} (upgrade Server if unsupported)", response.status())); }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
@@ -875,6 +920,7 @@ pub async fn upload_skill(
     );
     let resp = Client::builder()
         .no_proxy()
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| format!("构建 HTTP client 失败: {}", e))?
@@ -882,7 +928,7 @@ pub async fn upload_skill(
         .header(AUTH_HEADER, secret)
         .header("Content-Type", "application/zip")
         .body(zip_bytes)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("POST /skills/upload 失败: {}", e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -921,13 +967,14 @@ pub async fn refresh_account_quota(
     // `.no_proxy()` 同 upsert_account：Server 是 LAN/ZeroTier 私有 IP
     let c = Client::builder()
         .no_proxy()
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(45))
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
     let resp = c
         .post(&url)
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("POST /accounts/{}/refresh 失败: {}", id, e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -980,7 +1027,7 @@ pub async fn send_solo_heartbeat(
         .header(AUTH_HEADER, secret)
         .header("Content-Type", "application/json")
         .body(serde_json::to_vec(&body).map_err(|e| e.to_string())?)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("心跳失败: {}", e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -1012,7 +1059,7 @@ pub async fn push_solo_switch(
         .header(AUTH_HEADER, secret)
         .header("Content-Type", "application/json")
         .body(serde_json::to_vec(&body).map_err(|e| e.to_string())?)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("push /solo/current 失败: {}", e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -1032,7 +1079,7 @@ pub async fn report_session_anchor(base_url: &str, secret: &str, id: &str, activ
         .post(format!("{}/session-anchor", trim_url(base_url)))
         .header(AUTH_HEADER, secret)
         .json(&serde_json::json!({"id": id, "active": active}))
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| e.to_string())?
         .error_for_status()
@@ -1056,7 +1103,7 @@ pub async fn report_risk_state(
             "last_empty_response_at": last_empty_response_at,
             "routing_override": routing_override,
         }))
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| e.to_string())?
         .error_for_status()
@@ -1076,7 +1123,7 @@ pub async fn fetch_proxy_nodes(
     let resp = client()?
         .get(format!("{}/proxy-nodes", trim_url(base_url)))
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| e.to_string())?
         .error_for_status()
@@ -1095,7 +1142,7 @@ pub async fn set_proxy_node(
         .post(format!("{}/accounts/{}/proxy-node", trim_url(base_url), id))
         .header(AUTH_HEADER, secret)
         .json(&serde_json::json!({ "node": node }))
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| e.to_string())?
         .error_for_status()
@@ -1113,7 +1160,7 @@ pub async fn set_image_priority(
         .post(format!("{}/accounts/{}/image-priority", trim_url(base_url), id))
         .header(AUTH_HEADER, secret)
         .json(&serde_json::json!({ "priority": priority }))
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| e.to_string())?
         .error_for_status()
@@ -1135,7 +1182,7 @@ pub async fn set_image_max_concurrency(
         ))
         .header(AUTH_HEADER, secret)
         .json(&serde_json::json!({ "max_concurrency": max_concurrency }))
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| e.to_string())?
         .error_for_status()
@@ -1157,7 +1204,7 @@ pub async fn set_min_weekly_left(
         ))
         .header(AUTH_HEADER, secret)
         .json(&serde_json::json!({ "min_weekly_left_pct": min_weekly_left_pct }))
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| e.to_string())?
         .error_for_status()
@@ -1177,7 +1224,7 @@ pub async fn clear_image_limit(
             id
         ))
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| e.to_string())?
         .error_for_status()
@@ -1191,7 +1238,7 @@ pub async fn fetch_concurrency(base_url: &str, secret: &str) -> Result<serde_jso
     let resp = client()?
         .get(&url)
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("GET concurrency 失败: {}", e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -1210,7 +1257,7 @@ pub async fn fetch_token(base_url: &str, secret: &str, id: &str) -> Result<Remot
     let resp = client()?
         .get(&url)
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("GET token 失败: {}", e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -1236,7 +1283,7 @@ pub async fn refresh_token_now(
     let resp = client()?
         .post(&url)
         .header(AUTH_HEADER, secret)
-        .send()
+        .send_to(base_url)
         .await
         .map_err(|e| format!("POST refresh-token 失败: {}", e))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -1272,5 +1319,165 @@ mod image_history_transport_tests {
         let bad=unavailable.local_addr().unwrap();drop(unavailable);
         let report=fetch_image_history_best(&format!("http://{bad}"),&format!("http://{address}"),"test-secret",7,Some("test-account")).await.unwrap();
         assert_eq!(report.timezone,"Asia/Taipei");server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod address_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// The address cache is process-wide, so tests that use it take turns.
+    pub(super) static CACHE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Status(u16),
+        HangUp,
+        Never,
+    }
+
+    /// Answers /health with 200 and everything else with `reply`; counts the latter.
+    async fn server(reply: Reply) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let n = socket.read(&mut request).await.unwrap_or(0);
+                    let health = request[..n].starts_with(b"GET /health ");
+                    if !health {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let status = match reply {
+                        _ if health => 200,
+                        Reply::Status(status) => status,
+                        Reply::HangUp => return,
+                        Reply::Never => {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            return;
+                        }
+                    };
+                    let body = r#"{"auth_json":{},"refresh_token":null}"#;
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        (url, hits)
+    }
+
+    async fn unreachable() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_dead_address_is_replaced_on_the_very_next_request() {
+        let _cache = CACHE.lock().await;
+        let dead = unreachable().await;
+        let (alive, hits) = server(Reply::Status(200)).await;
+        set_cached_url(&dead);
+        // The cached address is still trusted until a request actually fails on it.
+        assert_eq!(resolve_base_url(&dead, &alive).await.unwrap(), dead);
+        assert!(fetch_token(&dead, "test-secret", "test").await.is_err());
+        assert_eq!(cached_url(), None);
+
+        let base = resolve_base_url(&dead, &alive).await.unwrap();
+        assert_eq!(base, alive);
+        assert!(fetch_token(&base, "test-secret", "test").await.is_ok());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(cached_url(), Some(alive));
+        invalidate_cached_url();
+    }
+
+    #[tokio::test]
+    async fn http_errors_and_slow_responses_keep_the_address() {
+        let _cache = CACHE.lock().await;
+        for status in [401, 404, 500, 503] {
+            let (url, _) = server(Reply::Status(status)).await;
+            set_cached_url(&url);
+            assert!(fetch_token(&url, "test-secret", "test").await.is_err());
+            assert_eq!(cached_url(), Some(url), "HTTP {status}");
+        }
+        let (slow, hits) = server(Reply::Never).await;
+        set_cached_url(&slow);
+        let error = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap()
+            .get(&slow)
+            .send_to(&slow)
+            .await
+            .unwrap_err();
+        assert!(error.is_timeout());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(cached_url(), Some(slow));
+        invalidate_cached_url();
+    }
+
+    #[tokio::test]
+    async fn a_late_failure_does_not_drop_a_newer_address() {
+        let _cache = CACHE.lock().await;
+        let dead = unreachable().await;
+        set_cached_url("http://127.0.0.1:9");
+        assert!(fetch_token(&dead, "test-secret", "test").await.is_err());
+        assert_eq!(cached_url().as_deref(), Some("http://127.0.0.1:9"));
+        // A trailing slash in settings is still the same address.
+        set_cached_url(&format!("{dead}/"));
+        assert!(fetch_token(&dead, "test-secret", "test").await.is_err());
+        assert_eq!(cached_url(), None);
+    }
+
+    #[tokio::test]
+    async fn a_post_that_breaks_midway_is_sent_only_once() {
+        let _cache = CACHE.lock().await;
+        let (url, hits) = server(Reply::HangUp).await;
+        set_cached_url(&url);
+        assert!(request_switch(&url, "test-secret", None, "test").await.is_err());
+        assert_eq!(cached_url(), None);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_address_that_drops_packets_fails_as_a_connection() {
+        let _cache = CACHE.lock().await;
+        // A full accept queue ignores new connections, like an unplugged host.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut held = Vec::new();
+        while let Ok(Ok(stream)) = tokio::time::timeout(
+            Duration::from_millis(300),
+            tokio::net::TcpStream::connect(address),
+        )
+        .await
+        {
+            held.push(stream);
+            assert!(held.len() < 64, "accept queue never filled");
+        }
+        let url = format!("http://{address}");
+        set_cached_url(&url);
+        let started = Instant::now();
+        assert!(fetch_token(&url, "test-secret", "test").await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(CONNECT_TIMEOUT_SECS + 2));
+        assert_eq!(cached_url(), None);
     }
 }
