@@ -1149,6 +1149,15 @@ pub(super) async fn handle(
     let mut concurrency_wait_ms: u64 = 0;
     const MAX_CONCURRENCY_WAIT_MS: u64 = 60_000;
     let mut reconciled = false;
+    // Parallel text-quota lane: share load with /images instead of waiting for every pool to
+    // run out. Hard-routed requests keep their account. A failure falls through to /images.
+    if hard.is_none() {
+        if let Some(resp) =
+            try_responses_fallback(state, path, headers, body, &ids, &request_id, true).await
+        {
+            return resp;
+        }
+    }
     loop {
         let (next_id, wait_for_cap) = match state.image_limits.lock() {
             Ok(mut limits) => {
@@ -1194,7 +1203,7 @@ pub(super) async fn handle(
                 return err_resp;
             }
             if let Some(resp) =
-                try_responses_fallback(state, path, headers, body, &ids, &request_id).await
+                try_responses_fallback(state, path, headers, body, &ids, &request_id, false).await
             {
                 return resp;
             }
@@ -1728,11 +1737,54 @@ fn extract_responses_image_b64(sse_bytes: &[u8]) -> Result<Vec<String>, String> 
     }
 }
 
-fn responses_fallback_candidates(store: &AccountStore, ids: &[String]) -> Vec<String> {
-    let mut ranked: Vec<(bool, i32, i32, String)> = ids
+/// Text-quota image fallback bookkeeping (in memory only): per-account in-flight count and
+/// upstream 429 cooldown, so a rate-limited account is not hit again by every queued request.
+#[derive(Default)]
+struct TextFallbackState {
+    in_flight: std::collections::HashMap<String, u32>,
+    cooldown_until: std::collections::HashMap<String, i64>,
+}
+
+static TEXT_FALLBACK: std::sync::LazyLock<Mutex<TextFallbackState>> =
+    std::sync::LazyLock::new(|| Mutex::new(TextFallbackState::default()));
+
+/// How long a request waits for a free text-fallback slot before giving up with 429.
+const TEXT_FALLBACK_SLOT_WAIT_SECS: u64 = 300;
+const TEXT_FALLBACK_DEFAULT_COOLDOWN_SECS: i64 = 60;
+
+struct TextFallbackSlot {
+    id: String,
+}
+
+impl Drop for TextFallbackSlot {
+    fn drop(&mut self) {
+        if let Ok(mut st) = TEXT_FALLBACK.lock() {
+            if let Some(n) = st.in_flight.get_mut(&self.id) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    st.in_flight.remove(&self.id);
+                }
+            }
+        }
+    }
+}
+
+/// Accounts opted into text-quota image fallback, with their concurrency cap.
+/// Only accounts with `image_text_fallback_max_concurrency > 0` take part.
+/// `parallel_only` keeps just the accounts that may share load while /images still has quota.
+fn responses_fallback_candidates(
+    store: &AccountStore,
+    ids: &[String],
+    parallel_only: bool,
+) -> Vec<(String, u32)> {
+    let mut ranked: Vec<(bool, i32, i32, String, u32)> = ids
         .iter()
         .filter_map(|id| {
             let acc = store.accounts.get(id)?;
+            let cap = acc.image_text_fallback_max_concurrency.filter(|&v| v > 0)?;
+            if parallel_only && !acc.image_text_fallback_parallel {
+                return None;
+            }
             if !acc.is_chatgpt_oauth() || acc.is_banned || acc.is_logged_out || acc.is_token_invalid
             {
                 return None;
@@ -1750,7 +1802,7 @@ fn responses_fallback_candidates(store: &AccountStore, ids: &[String]) -> Vec<St
                 }
                 None => (false, 500, 500),
             };
-            Some((is_pro, wk_left, h5_left, id.clone()))
+            Some((is_pro, wk_left, h5_left, id.clone(), cap))
         })
         .collect();
     // Prefer Pro first, then highest weekly remaining, then highest 5h remaining.
@@ -1760,9 +1812,77 @@ fn responses_fallback_candidates(store: &AccountStore, ids: &[String]) -> Vec<St
             .then_with(|| b.2.cmp(&a.2))
             .then_with(|| a.3.cmp(&b.3))
     });
-    ranked.into_iter().map(|x| x.3).collect()
+    ranked.into_iter().map(|x| (x.3, x.4)).collect()
 }
 
+/// Cooldown after an upstream 429 on /responses: retry-after, else the body's reset, else 60s.
+fn text_fallback_cooldown_secs(headers: &reqwest::header::HeaderMap, body: &[u8], now: i64) -> i64 {
+    let from_header = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<i64>().ok());
+    let from_body = serde_json::from_slice::<serde_json::Value>(body).ok().and_then(|v| {
+        let e = v.get("error").cloned().unwrap_or(v);
+        e.get("resets_in_seconds")
+            .and_then(|x| x.as_i64())
+            .or_else(|| e.get("resets_at").and_then(|x| x.as_i64()).map(|t| t - now))
+    });
+    from_header
+        .or(from_body)
+        .unwrap_or(TEXT_FALLBACK_DEFAULT_COOLDOWN_SECS)
+        .clamp(30, 6 * 3600)
+}
+
+fn text_fallback_cool(id: &str, secs: i64, now: i64) {
+    if let Ok(mut st) = TEXT_FALLBACK.lock() {
+        st.cooldown_until.insert(id.to_string(), now + secs);
+    }
+}
+
+enum SlotPick {
+    Got(TextFallbackSlot),
+    Full,
+    None,
+}
+
+fn pick_text_fallback_slot(cands: &[(String, u32)], tried: &HashSet<String>, now: i64) -> SlotPick {
+    let Ok(mut st) = TEXT_FALLBACK.lock() else {
+        return SlotPick::None;
+    };
+    let mut any_full = false;
+    for (id, cap) in cands {
+        if tried.contains(id) || st.cooldown_until.get(id).is_some_and(|&t| t > now) {
+            continue;
+        }
+        let n = st.in_flight.get(id).copied().unwrap_or(0);
+        if n >= *cap {
+            any_full = true;
+            continue;
+        }
+        st.in_flight.insert(id.clone(), n + 1);
+        return SlotPick::Got(TextFallbackSlot { id: id.clone() });
+    }
+    if any_full {
+        SlotPick::Full
+    } else {
+        SlotPick::None
+    }
+}
+
+/// Whether some opted-in account could take a text-fallback request right now (cooldowns only;
+/// a full concurrency cap still counts as available because requests queue for a slot).
+fn text_fallback_usable(cands: &[(String, u32)], now: i64) -> bool {
+    let Ok(st) = TEXT_FALLBACK.lock() else {
+        return false;
+    };
+    cands
+        .iter()
+        .any(|(id, _)| !st.cooldown_until.get(id).is_some_and(|&t| t > now))
+}
+
+/// `parallel`: called while /images still has quota. Only parallel-enabled accounts with a free
+/// slot right now are used, nothing waits, and any failure returns None so the caller goes on
+/// to the normal /images path. Otherwise (all /images exhausted) requests queue for a slot.
 async fn try_responses_fallback(
     state: &ProxyState,
     path: &str,
@@ -1770,20 +1890,54 @@ async fn try_responses_fallback(
     body: &Bytes,
     ids: &[String],
     request_id: &str,
+    parallel: bool,
 ) -> Option<Response<ProxyBody>> {
-    let fallback_ids = match state.store.lock() {
+    let candidates = match state.store.lock() {
         Ok(store) => {
             if !store.settings.image_responses_fallback_enabled {
                 return None;
             }
-            responses_fallback_candidates(&store, ids)
+            responses_fallback_candidates(&store, ids, parallel)
         }
         Err(_) => return None,
     };
-    if fallback_ids.is_empty() {
+    if candidates.is_empty() || !text_fallback_usable(&candidates, Utc::now().timestamp()) {
         return None;
     }
-    let parsed = parse_image_request(headers, body)?;
+    if parallel {
+        // Cheap pre-check so a saturated fallback never delays the /images path.
+        let now = Utc::now().timestamp();
+        let free = TEXT_FALLBACK.lock().ok().is_some_and(|st| {
+            candidates.iter().any(|(id, cap)| {
+                !st.cooldown_until.get(id).is_some_and(|&t| t > now)
+                    && st.in_flight.get(id).copied().unwrap_or(0) < *cap
+            })
+        });
+        if !free {
+            return None;
+        }
+    }
+    let Some(parsed) = parse_image_request(headers, body) else {
+        if parallel {
+            return None;
+        }
+        // Quota probes (e.g. an empty prompt) must not read "no quota" while the text-quota
+        // fallback can still draw; answer a plain 400 so the caller goes on to a real request.
+        return Some(
+            Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header("content-type", "application/json")
+                .body(full_body(Bytes::from(
+                    serde_json::json!({"error": {
+                        "type": "invalid_request_error", "code": "prompt_required",
+                        "message": "[Codex Switcher] 生图独立池已用满，文本额度兜底可用；请求需要非空 prompt。",
+                        "scope": "codex_images_text_fallback",
+                    }})
+                    .to_string(),
+                )))
+                .unwrap(),
+        );
+    };
     let payload = build_responses_image_payload(&parsed);
     let payload_bytes = Bytes::from(serde_json::to_vec(&payload).ok()?);
     let (resp_url, host) = get_upstream(true, None, "/responses");
@@ -1797,7 +1951,33 @@ async fn try_responses_fallback(
         reqwest::header::HeaderValue::from_static("text/event-stream"),
     );
 
-    for id in fallback_ids {
+    let mut tried: HashSet<String> = HashSet::new();
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(TEXT_FALLBACK_SLOT_WAIT_SECS);
+    let mut waited = false;
+    loop {
+        let slot = match pick_text_fallback_slot(&candidates, &tried, Utc::now().timestamp()) {
+            SlotPick::Got(slot) => slot,
+            SlotPick::Full if !parallel && std::time::Instant::now() < deadline => {
+                if !waited {
+                    waited = true;
+                    println!("[ImageQuota] /responses 兜底并发已满，排队等空位 request={}", request_id);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            }
+            SlotPick::Full if parallel => return None,
+            SlotPick::Full => {
+                eprintln!(
+                    "[ImageQuota] /responses 兜底等空位超过 {}s，放弃 request={}",
+                    TEXT_FALLBACK_SLOT_WAIT_SECS, request_id
+                );
+                return None;
+            }
+            SlotPick::None => return None,
+        };
+        let id = slot.id.clone();
+        tried.insert(id.clone());
         let Ok(access_token) = token(state, &id, false).await else {
             continue;
         };
@@ -1823,8 +2003,28 @@ async fn try_responses_fallback(
         };
         let status = response.status();
         if !status.is_success() {
-            attempt.finish("http_error", Some(status.as_u16()), 0, None, None);
-            eprintln!("[ImageQuota] /responses 兜底 account={} 返回 HTTP {}", id, status.as_u16());
+            let resp_headers_seen = response.headers().clone();
+            let raw = response.bytes().await.unwrap_or_default();
+            if status.as_u16() == 429 {
+                let now = Utc::now().timestamp();
+                let secs = text_fallback_cooldown_secs(&resp_headers_seen, &raw, now);
+                text_fallback_cool(&id, secs, now);
+                attempt.finish("rate_limited", Some(429), 0, Some(now + secs), None);
+                eprintln!(
+                    "[ImageQuota] /responses 兜底 account={} 返回 429，冷却 {}s: {}",
+                    id,
+                    secs,
+                    String::from_utf8_lossy(&raw[..raw.len().min(300)])
+                );
+            } else {
+                attempt.finish("http_error", Some(status.as_u16()), 0, None, None);
+                eprintln!(
+                    "[ImageQuota] /responses 兜底 account={} 返回 HTTP {}: {}",
+                    id,
+                    status.as_u16(),
+                    String::from_utf8_lossy(&raw[..raw.len().min(300)])
+                );
+            }
             continue;
         }
         let Ok(raw) = response.bytes().await else {
@@ -1861,7 +2061,14 @@ async fn try_responses_fallback(
                 );
             }
             Err(err) => {
-                attempt.finish("http_error", Some(502), 0, None, None);
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("rate_limit") || lower.contains("usage_limit") {
+                    let now = Utc::now().timestamp();
+                    text_fallback_cool(&id, TEXT_FALLBACK_DEFAULT_COOLDOWN_SECS, now);
+                    attempt.finish("rate_limited", Some(429), 0, Some(now + TEXT_FALLBACK_DEFAULT_COOLDOWN_SECS), None);
+                } else {
+                    attempt.finish("http_error", Some(502), 0, None, None);
+                }
                 eprintln!(
                     "[ImageQuota] /responses 兜底 account={} 未产出图片: {}",
                     id, err
@@ -1870,12 +2077,56 @@ async fn try_responses_fallback(
             }
         }
     }
-    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_fallback_only_uses_opted_in_accounts() {
+        let mut store = AccountStore::default();
+        let auth = serde_json::json!({"tokens": {"access_token": "eyJ.test"}});
+        let on = store.add_account("on@example.com".into(), auth.clone(), None);
+        let off = store.add_account("off@example.com".into(), auth, None);
+        store.accounts.get_mut(&on.id).unwrap().image_text_fallback_max_concurrency = Some(2);
+        let ids = vec![on.id.clone(), off.id.clone()];
+        assert_eq!(responses_fallback_candidates(&store, &ids, false), vec![(on.id.clone(), 2)]);
+        assert!(responses_fallback_candidates(&store, &ids, true).is_empty());
+        store.accounts.get_mut(&on.id).unwrap().image_text_fallback_parallel = true;
+        assert_eq!(responses_fallback_candidates(&store, &ids, true), vec![(on.id.clone(), 2)]);
+    }
+
+    #[test]
+    fn text_fallback_slots_respect_cap_and_cooldown() {
+        let now = Utc::now().timestamp();
+        let id = format!("slot-{}", uuid::Uuid::new_v4());
+        let cands = vec![(id.clone(), 1)];
+        let none = HashSet::new();
+        let first = match pick_text_fallback_slot(&cands, &none, now) {
+            SlotPick::Got(s) => s,
+            _ => panic!("first slot"),
+        };
+        assert!(matches!(pick_text_fallback_slot(&cands, &none, now), SlotPick::Full));
+        drop(first);
+        assert!(matches!(pick_text_fallback_slot(&cands, &none, now), SlotPick::Got(_)));
+        text_fallback_cool(&id, 60, now);
+        assert!(!text_fallback_usable(&cands, now));
+        assert!(matches!(pick_text_fallback_slot(&cands, &none, now), SlotPick::None));
+        assert!(text_fallback_usable(&cands, now + 61));
+    }
+
+    #[test]
+    fn text_fallback_cooldown_prefers_retry_after_then_body() {
+        let now = 1_000_000;
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("retry-after", "120".parse().unwrap());
+        assert_eq!(text_fallback_cooldown_secs(&h, b"{}", now), 120);
+        let empty = reqwest::header::HeaderMap::new();
+        let body = serde_json::json!({"error": {"resets_at": now + 900}}).to_string();
+        assert_eq!(text_fallback_cooldown_secs(&empty, body.as_bytes(), now), 900);
+        assert_eq!(text_fallback_cooldown_secs(&empty, b"x", now), 60);
+    }
 
     #[test]
     fn image_paths_are_segment_scoped_and_keep_queries() {

@@ -571,6 +571,14 @@ pub struct Account {
     /// 单号生图硬并发上限（None 或 0 = 默认无硬上限，正数如 1/2/3 = 同时在途生图请求绝不超过该值，防低价区 Pro 触发降权）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_max_concurrency: Option<u32>,
+    /// 独立生图池全部受限后，用本号文本额度（/responses image_generation）兜底出图的并发上限。
+    /// None 或 0 = 本号不参与兜底；正数 = 参与兜底，同时在途兜底请求不超过该值。需同时打开全局
+    /// `image_responses_fallback_enabled`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_text_fallback_max_concurrency: Option<u32>,
+    /// true = 文本额度兜底不必等独立生图池全部用满，有空位时就与 /images 号并行分走请求。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_text_fallback_parallel: bool,
     /// 单号周限额保底百分比（None 或 0 = 不预留；如 10 = 周限额剩余 <= 10% 时自动暂停该号生图和常规切号，把最后 10% 留给网页端）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_weekly_left_pct: Option<u32>,
@@ -1668,6 +1676,8 @@ impl AccountStore {
             last_proxy_error: None,
             image_priority: 0,
             image_max_concurrency: None,
+            image_text_fallback_max_concurrency: None,
+            image_text_fallback_parallel: false,
             min_weekly_left_pct: None,
             model_integrity: None,
         };
@@ -1752,6 +1762,8 @@ impl AccountStore {
             last_proxy_error: None,
             image_priority: 0,
             image_max_concurrency: None,
+            image_text_fallback_max_concurrency: None,
+            image_text_fallback_parallel: false,
             min_weekly_left_pct: None,
             model_integrity: None,
         };
@@ -1818,6 +1830,8 @@ impl AccountStore {
             last_proxy_error: None,
             image_priority: 0,
             image_max_concurrency: None,
+            image_text_fallback_max_concurrency: None,
+            image_text_fallback_parallel: false,
             min_weekly_left_pct: None,
             model_integrity: None,
         };

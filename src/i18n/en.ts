@@ -2007,7 +2007,7 @@ export const englishReplacements: readonly (readonly [string, string])[] = [
   ["CPM / 节点表", "CPM / Node Table"],
   ["（未在节点表）", " (not in node table)"],
   ["生图 429 时走文本额度兜底（/responses）", "Fallback to text quota (/responses) on image 429"],
-  ["关闭（默认）：仅使用 /images 生图额度池。开启后，当所有可用生图号在 /images 均 429 受限时，自动改走 /responses 内置 image_generation 工具继续出图（消耗账号的 5H / 周文本额度），并透明返回标准生图 JSON。", "Off (default): use only the /images quota pool. When enabled, if all image accounts are 429-limited on /images, automatically falls back to /responses with the built-in image_generation tool (consuming 5h/weekly text quota) and returns standard Images API JSON."],
+  ["关闭（默认）：仅使用 /images 生图额度池。开启后，当所有可用生图号在 /images 均 429 受限时，自动改走 /responses 内置 image_generation 工具继续出图（消耗账号的 5H / 周文本额度），并透明返回标准生图 JSON。只有在 Server 上设置了“文本额度兜底并发”的号才参与，超出并发会排队，上游 429 后该号冷却。", "Off (default): use only the /images quota pool. When enabled, if all image accounts are 429-limited on /images, automatically falls back to /responses with the built-in image_generation tool (consuming 5h/weekly text quota) and returns standard Images API JSON. Only accounts with a text-fallback concurrency set on the Server take part; requests over that cap queue, and an upstream 429 cools the account down."],
   ["生图高优先级（+", "High image priority (+"],
   ["）：先燃尽此号额度再消耗普通号", "): drain this account before normal accounts"],
   ["生图低优先级（", "Low image priority ("],

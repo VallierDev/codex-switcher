@@ -465,6 +465,47 @@ async fn route(
                         Err(e) => err_resp(e),
                     };
                 }
+                (Method::POST, Some("image-text-fallback")) => {
+                    // 独立生图池用满后，用本号文本额度兜底出图的并发上限；null/0 = 不参与兜底。
+                    #[derive(serde::Deserialize)]
+                    struct Patch {
+                        max_concurrency: Option<u32>,
+                        /// Omitted = keep the current parallel flag.
+                        #[serde(default)]
+                        parallel: Option<bool>,
+                    }
+                    let bytes = match req.into_body().collect().await {
+                        Ok(b) => b.to_bytes(),
+                        Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+                    };
+                    let patch: Patch = match serde_json::from_slice(&bytes) {
+                        Ok(p) => p,
+                        Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+                    };
+                    let normalized = patch.max_concurrency.filter(|&v| v > 0).map(|v| v.clamp(1, 20));
+                    let mut store = match state.store.lock() {
+                        Ok(s) => s,
+                        Err(e) => return err_resp(e.to_string()),
+                    };
+                    let Some(a) = store.accounts.get_mut(id) else {
+                        return json_resp(StatusCode::NOT_FOUND, json!({"error": "Account not found"}));
+                    };
+                    if !a.is_chatgpt_oauth() {
+                        return json_resp(StatusCode::BAD_REQUEST, json!({"error": "Not a ChatGPT account"}));
+                    }
+                    a.image_text_fallback_max_concurrency = normalized;
+                    if let Some(parallel) = patch.parallel {
+                        a.image_text_fallback_parallel = parallel;
+                    }
+                    let parallel = a.image_text_fallback_parallel;
+                    let saved = store.save();
+                    drop(store);
+                    let _ = state.app_handle.emit("accounts-updated", ());
+                    return match saved {
+                        Ok(()) => json_resp(StatusCode::OK, json!({"ok": true, "max_concurrency": normalized, "parallel": parallel})),
+                        Err(e) => err_resp(e),
+                    };
+                }
                 (Method::POST, Some("min-weekly-left")) => {
                     #[derive(serde::Deserialize)]
                     struct Patch {
@@ -603,6 +644,8 @@ fn handle_list_quota(state: &ApiState) -> Response<ResponseBody> {
                 "last_proxy_error": a.last_proxy_error,
                 "image_priority": a.image_priority,
                 "image_max_concurrency": a.image_max_concurrency,
+                "image_text_fallback_max_concurrency": a.image_text_fallback_max_concurrency,
+                "image_text_fallback_parallel": a.image_text_fallback_parallel,
                 "min_weekly_left_pct": a.min_weekly_left_pct,
                 "model_integrity": a.model_integrity,
             })
@@ -1126,6 +1169,11 @@ async fn handle_upsert(state: &ApiState, req: Request<Incoming>) -> Response<Res
                 }
                 if to_write.image_max_concurrency.is_none() && old.image_max_concurrency.is_some() {
                     to_write.image_max_concurrency = old.image_max_concurrency;
+                }
+                if to_write.image_text_fallback_max_concurrency.is_none() {
+                    // Server-only setting: client account pushes never carry it.
+                    to_write.image_text_fallback_max_concurrency = old.image_text_fallback_max_concurrency;
+                    to_write.image_text_fallback_parallel = old.image_text_fallback_parallel;
                 }
                 if to_write.min_weekly_left_pct.is_none() && old.min_weekly_left_pct.is_some() {
                     to_write.min_weekly_left_pct = old.min_weekly_left_pct;

@@ -430,7 +430,7 @@ export function Settings({ accounts = [], onSetSessionAnchor }: SettingsProps = 
                     <div className="setting-info">
                         <span className="setting-label">生图 429 时走文本额度兜底（/responses）</span>
                         <span className="setting-desc">
-                            关闭（默认）：仅使用 /images 生图额度池。开启后，当所有可用生图号在 /images 均 429 受限时，自动改走 /responses 内置 image_generation 工具继续出图（消耗账号的 5H / 周文本额度），并透明返回标准生图 JSON。
+                            关闭（默认）：仅使用 /images 生图额度池。开启后，当所有可用生图号在 /images 均 429 受限时，自动改走 /responses 内置 image_generation 工具继续出图（消耗账号的 5H / 周文本额度），并透明返回标准生图 JSON。只有在 Server 上设置了“文本额度兜底并发”的号才参与，超出并发会排队，上游 429 后该号冷却。
                         </span>
                     </div>
                     <label className="toggle">

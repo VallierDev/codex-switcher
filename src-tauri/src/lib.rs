@@ -7743,6 +7743,8 @@ mod tests {
             last_proxy_error: None,
             image_priority: 0,
             image_max_concurrency: None,
+            image_text_fallback_max_concurrency: None,
+            image_text_fallback_parallel: false,
             min_weekly_left_pct: None,
             model_integrity: None,
         }
