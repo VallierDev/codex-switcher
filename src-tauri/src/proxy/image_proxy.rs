@@ -1844,9 +1844,13 @@ fn responses_fallback_candidates(
             {
                 return None;
             }
+            // Honour the account's own weekly reserve (保底); with none set, draw down to 0%.
+            if acc.weekly_reserve_reached(chrono::Utc::now().timestamp()) {
+                return None;
+            }
             let (is_pro, wk_left, h5_left) = match acc.cached_quota.as_ref() {
                 Some(q) => {
-                    if q.five_hour_left <= 2.0 || q.weekly_left <= 2.0 {
+                    if q.five_hour_left <= 0.0 || q.weekly_left <= 0.0 {
                         return None;
                     }
                     (
@@ -2184,6 +2188,48 @@ mod tests {
         assert!(responses_fallback_candidates(&store, &ids, true).is_empty());
         store.accounts.get_mut(&on.id).unwrap().image_text_fallback_parallel = true;
         assert_eq!(responses_fallback_candidates(&store, &ids, true), vec![(on.id.clone(), 2)]);
+    }
+
+    #[test]
+    fn text_fallback_uses_last_weekly_percent_unless_reserved() {
+        let now = Utc::now().timestamp();
+        let mut store = AccountStore::default();
+        let auth = serde_json::json!({"tokens": {"access_token": "eyJ.test"}});
+        let pro = store.add_account("pro@example.com".into(), auth, None);
+        let acc = store.accounts.get_mut(&pro.id).unwrap();
+        acc.image_text_fallback_max_concurrency = Some(10);
+        acc.cached_quota = Some(crate::account::CachedQuota {
+            desktop_gate: None,
+            five_hour_left: 2.0,
+            five_hour_reset: "".into(),
+            five_hour_reset_at: Some(now + 300_000),
+            primary_window_seconds: Some(604_800),
+            five_hour_label: "周限额".into(),
+            weekly_left: 100.0,
+            weekly_reset: "".into(),
+            weekly_reset_at: None,
+            secondary_window_seconds: None,
+            weekly_label: "周限额".into(),
+            plan_type: "pro".into(),
+            is_valid_for_cli: true,
+            credits_balance: Some(0.0),
+            has_credits: false,
+            reset_credits: Some(0),
+            spark: None,
+            luna_reserve: None,
+            updated_at: Utc::now(),
+        });
+        let ids = vec![pro.id.clone()];
+        // 2% weekly left and no reserve: still used.
+        assert_eq!(responses_fallback_candidates(&store, &ids, false), vec![(pro.id.clone(), 10)]);
+        // A 5% reserve keeps the last 2% for the web.
+        store.accounts.get_mut(&pro.id).unwrap().min_weekly_left_pct = Some(5);
+        assert!(responses_fallback_candidates(&store, &ids, false).is_empty());
+        // Fully used: dropped even without a reserve.
+        let acc = store.accounts.get_mut(&pro.id).unwrap();
+        acc.min_weekly_left_pct = None;
+        acc.cached_quota.as_mut().unwrap().five_hour_left = 0.0;
+        assert!(responses_fallback_candidates(&store, &ids, false).is_empty());
     }
 
     #[test]
