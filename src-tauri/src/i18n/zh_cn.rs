@@ -29,6 +29,20 @@ impl BackendLocale for ChineseLocale {
         "切换到下一个账号"
     }
 
+    #[cfg(target_os = "linux")]
+    fn graphics(&self) -> super::GraphicsLabels {
+        super::GraphicsLabels {
+            menu: "恢复界面",
+            normal: "下次启动时使用默认模式",
+            compat: "下次启动时使用兼容模式",
+            saved: "图形设置已保存。请等请求完成后，从托盘退出并重新打开 Codex Switcher。",
+            failed: "无法保存图形设置，请检查磁盘空间和写入权限。",
+            enabled: "界面多次崩溃，已为下次启动选择兼容模式。请等请求完成后，从托盘退出并重新打开 Codex Switcher。",
+            disabled: "界面多次崩溃，已为下次启动恢复默认模式。请等请求完成后，从托盘退出并重新打开 Codex Switcher。",
+            unchanged: "界面多次崩溃。已保留现有设置。请检查启动环境或从托盘手动选择图形模式。",
+        }
+    }
+
     fn tray_quit(&self) -> &'static str {
         "退出"
     }

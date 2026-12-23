@@ -31,6 +31,7 @@ use tungstenite::client::IntoClientRequest;
 use crate::account::{AccountKind, AccountStore};
 use crate::session_affinity::SessionAffinity;
 use crate::session_routes::SessionRoutesStore;
+use crate::tool_previews;
 use crate::sse_watchdog::{wrap_with_sse_watchdog, SseStreamDiagnostic};
 use crate::switch_log::{SwitchLogger, SwitchReason};
 use crate::token_tracker::TokenTracker;
@@ -40,6 +41,9 @@ pub use crate::turn_state::TurnStateStatus;
 mod image_proxy;
 mod pinned_text;
 
+// The local WS → HTTP bridge already processed the frame with its handshake ID.
+// Strip this marker before routing. Never add a chat ID to the forwarded body.
+const PREVIEWS_CHECKED: &str = "x-switcher-previews-checked";
 const CHATGPT_ACCOUNT_ID_HEADER: &str = "chatgpt-account-id";
 const ACCOUNT_ROUTING_OVERRIDE_HEADER: &str = "x-openai-account-routing-override";
 const DEFAULT_RISK_ROUTING_OVERRIDE: &str = "us_cr";
@@ -981,10 +985,7 @@ async fn resolve_token_with_affinity(
     // 0) 用户级硬路由优先：session_id 命中 enabled route → 强制用绑定账号 token，
     //    即使账号被标 banned/logged_out 也照打（让上游回 401/403），不触发自动切号。
     let hard_route_hit: Option<(String, String, String)> = {
-        let mut routes = state
-            .session_routes
-            .lock()
-            .map_err(|e| format!("session_routes lock: {}", e))?;
+        let mut routes = SessionRoutesStore::lock(&state.session_routes);
         if let Some(route) = routes.find_enabled_by_session(sk) {
             let route_id = route.id.clone();
             let account_id = route.account_id.clone();
@@ -1995,6 +1996,26 @@ fn antigravity_codex_catalog_entry(
     entry
 }
 
+fn build_augmented_models_headers(
+    req_headers: &hyper::HeaderMap,
+    upstream_host: &str,
+) -> reqwest::header::HeaderMap {
+    let mut headers = build_upstream_headers(req_headers, upstream_host);
+    // Native validators and ranges describe a different catalog. Merging local
+    // models requires the complete native body, even if its revision is unchanged.
+    for name in [
+        reqwest::header::IF_NONE_MATCH,
+        reqwest::header::IF_MODIFIED_SINCE,
+        reqwest::header::IF_MATCH,
+        reqwest::header::IF_UNMODIFIED_SINCE,
+        reqwest::header::IF_RANGE,
+        reqwest::header::RANGE,
+    ] {
+        headers.remove(name);
+    }
+    headers
+}
+
 async fn handle_models_with_antigravity(
     state: Arc<ProxyState>,
     req_headers: &hyper::HeaderMap,
@@ -2067,7 +2088,7 @@ async fn handle_models_with_antigravity(
         )
     };
     let (url, host) = get_upstream(is_chatgpt, relay_base_url.as_deref(), path_and_query);
-    let mut headers = build_upstream_headers(req_headers, &host);
+    let mut headers = build_augmented_models_headers(req_headers, &host);
     headers.insert(
         reqwest::header::AUTHORIZATION,
         match reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
@@ -2473,7 +2494,7 @@ fn resolve_hard_route(
         .unwrap_or(&sk)
         .to_string();
     let account_id = {
-        let mut routes = state.session_routes.lock().ok()?;
+        let mut routes = SessionRoutesStore::lock(&state.session_routes);
         match routes.find_enabled_by_session(&raw_session) {
             Some(r) => {
                 let aid = r.account_id.clone();
@@ -2483,16 +2504,6 @@ fn resolve_hard_route(
                 aid
             }
             None => {
-                let known: Vec<String> = routes
-                    .routes
-                    .values()
-                    .filter(|r| r.enabled)
-                    .map(|r| r.session_id.clone())
-                    .collect();
-                println!(
-                    "[Proxy] Hard route MISS: incoming session_key={:?} raw={:?} known_routes={:?}",
-                    sk, raw_session, known
-                );
                 return None;
             }
         }
@@ -4547,7 +4558,8 @@ async fn handle_request_inner(
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
-    let req_headers = req.headers().clone();
+    let mut req_headers = req.headers().clone();
+    let previews_checked = req_headers.remove(PREVIEWS_CHECKED).is_some();
     let body_bytes = match req.into_body().collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(e) => {
@@ -4570,10 +4582,17 @@ async fn handle_request_inner(
 
     // ── 原生 Antigravity 模型路由 ──
     // Client 与 Codex 同构：Mini 只管 RT/ST，请求从当前运行 Codex 的机器直连 Google。
-    let body_for_routing = match decode_request_body_for_routing(&req_headers, &body_bytes) {
+    let mut body_for_routing = match decode_request_body_for_routing(&req_headers, &body_bytes) {
         Ok(body) => body,
         Err(error) => return Ok(error_response(StatusCode::BAD_REQUEST, &error)),
     };
+    let mut body_bytes = body_bytes;
+    let path = path_and_query.split('?').next().unwrap_or_default();
+    if !previews_checked && method == Method::POST
+        && matches!(path, "/v1/responses" | "/responses" | "/v1/responses/compact" | "/responses/compact")
+    {
+        tool_previews::http(&mut req_headers, &mut body_for_routing, &mut body_bytes).await;
+    }
     if let Some(model) = request_model(&body_for_routing) {
         if crate::relay_catalog::is_relay_model_slug(&model) {
             return Ok(handle_named_relay_response(
@@ -5382,7 +5401,10 @@ async fn handle_request_inner(
     let should_check_capacity_body = (status_code.as_u16() >= 500 && status_code.as_u16() < 600)
         || (status_code == reqwest::StatusCode::OK && is_json_response);
     if should_check_capacity_body {
-        let resp_bytes = upstream_resp.bytes().await.unwrap_or_default();
+        let (resp_headers, resp_bytes) = match buffer_upstream_response(upstream_resp).await {
+            Ok(parts) => parts,
+            Err(response) => return Ok(response),
+        };
         let body_lower = String::from_utf8_lossy(&resp_bytes).to_lowercase();
         let is_capacity = matches_global_capacity(&body_lower)
             || status_code == reqwest::StatusCode::SERVICE_UNAVAILABLE
@@ -5478,9 +5500,7 @@ async fn handle_request_inner(
             ));
         }
         // 不是容量满的 5xx → 缓冲下来的 body 透传给 codex
-        return Ok(Response::builder()
-            .status(status_code.as_u16())
-            .header("content-type", "application/json")
+        return Ok(response_builder_with_upstream_headers(status_code, &resp_headers)
             .body(full_body(resp_bytes))
             .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "5xx 透传")));
     }
@@ -6893,7 +6913,162 @@ async fn forward_with_token(
     } else {
         (&state.client, "shared")
     };
-    forward_with_client(state, client, route, method, upstream_url, base_headers, body, token).await
+    // The catalog is large and Codex gives its refresh only a short timeout.
+    // Decode gzip explicitly; the passthrough clients have no response decoder.
+    let compressed_catalog = is_chatgpt_models_request(method, upstream_url, base_headers);
+    if compressed_catalog {
+        let mut headers = base_headers.clone();
+        headers.insert(
+            reqwest::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        let response = forward_with_client(
+            state,
+            client,
+            route,
+            method,
+            upstream_url,
+            &headers,
+            body,
+            token,
+        )
+        .await?;
+        decode_models_response(response).await
+    } else {
+        forward_with_client(
+            state,
+            client,
+            route,
+            method,
+            upstream_url,
+            base_headers,
+            body,
+            token,
+        )
+        .await
+    }
+}
+
+fn is_chatgpt_models_request(
+    method: &Method,
+    raw: &str,
+    headers: &reqwest::header::HeaderMap,
+) -> bool {
+    method == Method::GET
+        && !headers.contains_key(reqwest::header::RANGE)
+        && url::Url::parse(raw).ok().is_some_and(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some(CHATGPT_HOST)
+                && url.port_or_known_default() == Some(443)
+                && url.path() == "/backend-api/codex/models"
+        })
+}
+
+const MODELS_COMPRESSED_LIMIT: usize = 2 * 1024 * 1024;
+const MODELS_DECODED_LIMIT: usize = 4 * 1024 * 1024;
+
+fn decode_models_gzip(raw: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut decoded = Vec::new();
+    flate2::read::MultiGzDecoder::new(raw)
+        .take(MODELS_DECODED_LIMIT as u64 + 1)
+        .read_to_end(&mut decoded)
+        .map_err(|error| format!("Invalid gzip model catalog: {error}"))?;
+    if decoded.len() > MODELS_DECODED_LIMIT {
+        return Err("Decoded model catalog exceeds size limit".into());
+    }
+    Ok(decoded)
+}
+
+fn normalize_decoded_models_headers(headers: &mut reqwest::header::HeaderMap) {
+    headers.remove(reqwest::header::CONTENT_ENCODING);
+    headers.remove(reqwest::header::CONTENT_LENGTH);
+    // Decoding changes representation bytes, so a strong upstream ETag can only
+    // remain a weak validator for the JSON sent to the client.
+    if let Some(etag) = headers
+        .get(reqwest::header::ETAG)
+        .filter(|value| value.as_bytes().starts_with(b"\""))
+    {
+        let mut weak = b"W/".to_vec();
+        weak.extend_from_slice(etag.as_bytes());
+        if let Ok(value) = HeaderValue::from_bytes(&weak) {
+            headers.insert(reqwest::header::ETAG, value);
+        }
+    }
+}
+
+async fn decode_models_response(
+    mut response: reqwest::Response,
+) -> Result<reqwest::Response, String> {
+    if response.status() == StatusCode::NOT_MODIFIED {
+        // A 304 updates cached metadata, not a body. Keep it consistent with the
+        // decoded catalog, including when the server omits Content-Encoding.
+        normalize_decoded_models_headers(response.headers_mut());
+        return Ok(response);
+    }
+    if response.status().is_informational() || matches!(response.status().as_u16(), 204 | 205) {
+        return Ok(response);
+    }
+    let mut encodings = response
+        .headers()
+        .get_all(reqwest::header::CONTENT_ENCODING)
+        .iter();
+    let encoding = match encodings.next() {
+        None => "identity",
+        Some(value) => value
+            .to_str()
+            .map_err(|_| "Invalid model catalog content encoding")?
+            .trim(),
+    };
+    let gzip = encoding.eq_ignore_ascii_case("gzip");
+    if encodings.next().is_some() || (!gzip && !encoding.eq_ignore_ascii_case("identity")) {
+        return Err("Unsupported model catalog content encoding".into());
+    }
+    if gzip
+        && (response.status() == StatusCode::PARTIAL_CONTENT
+            || response
+                .headers()
+                .contains_key(reqwest::header::CONTENT_RANGE))
+    {
+        return Err("Cannot decode a partial model catalog".into());
+    }
+    let mut builder = Response::builder()
+        .status(response.status())
+        .version(response.version());
+    let mut headers = response.headers().clone();
+    if gzip {
+        normalize_decoded_models_headers(&mut headers);
+    }
+    *builder
+        .headers_mut()
+        .ok_or("Cannot build model catalog response")? = headers;
+    let limit = if gzip {
+        MODELS_COMPRESSED_LIMIT
+    } else {
+        MODELS_DECODED_LIMIT
+    };
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err("Model catalog exceeds size limit".into());
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| error.without_url().to_string())?
+    {
+        if raw.len().saturating_add(chunk.len()) > limit {
+            return Err("Model catalog exceeds size limit".into());
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    let body = if gzip { decode_models_gzip(&raw)? } else { raw };
+    builder
+        .body(body)
+        .map(reqwest::Response::from)
+        .map_err(|error| error.to_string())
 }
 
 async fn forward_chat_inbound_with_token(
@@ -8554,19 +8729,33 @@ fn dump_moderation_sample(buf: Arc<Mutex<Vec<u8>>>, hit_kw: &'static str) {
     });
 }
 
-/// 同上，但允许传入已经缓冲的 prefix（bootstrap 阶段读到的字节），prefix 先发再接 rest。
-fn build_stream_response_from_parts(
+async fn buffer_upstream_response(
+    response: reqwest::Response,
+) -> Result<(reqwest::header::HeaderMap, Bytes), Response<ProxyBody>> {
+    let headers = response.headers().clone();
+    response
+        .bytes()
+        .await
+        .map(|body| (headers, body))
+        .map_err(|error| {
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "Upstream response body was interrupted: {}",
+                    error.without_url()
+                ),
+            )
+        })
+}
+
+/// Copy response metadata without forwarding stale framing or account identity.
+fn response_builder_with_upstream_headers(
     status: reqwest::StatusCode,
-    headers: reqwest::header::HeaderMap,
-    prefix: Bytes,
-    rest: ByteStream,
-    tracker: Option<Arc<TokenTracker>>,
-    affinity_ctx: Option<AffinityCtx>,
-    turn_state_ctx: Option<TurnStateCtx>,
-) -> Response<ProxyBody> {
+    headers: &reqwest::header::HeaderMap,
+) -> hyper::http::response::Builder {
     let mut builder = Response::builder().status(status.as_u16());
 
-    for (name, value) in &headers {
+    for (name, value) in headers {
         if matches!(
             name.as_str(),
             "content-length" | "transfer-encoding" | "connection" | "trailer" | "upgrade"
@@ -8580,6 +8769,21 @@ fn build_stream_response_from_parts(
             }
         }
     }
+
+    builder
+}
+
+/// 同上，但允许传入已经缓冲的 prefix（bootstrap 阶段读到的字节），prefix 先发再接 rest。
+fn build_stream_response_from_parts(
+    status: reqwest::StatusCode,
+    headers: reqwest::header::HeaderMap,
+    prefix: Bytes,
+    rest: ByteStream,
+    tracker: Option<Arc<TokenTracker>>,
+    affinity_ctx: Option<AffinityCtx>,
+    turn_state_ctx: Option<TurnStateCtx>,
+) -> Response<ProxyBody> {
+    let builder = response_builder_with_upstream_headers(status, &headers);
 
     let usage_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
 
@@ -8855,6 +9059,80 @@ fn full_body(bytes: Bytes) -> ProxyBody {
 // ────────────────────────────────────────────────────────────────
 // WebSocket 代理
 // ────────────────────────────────────────────────────────────────
+
+// Limit the local frame even when Codex replays a large history. Leave the
+// upstream decoder and tungstenite's total message limit unchanged.
+fn client_ws_config() -> tungstenite::protocol::WebSocketConfig {
+    tungstenite::protocol::WebSocketConfig::default().max_frame_size(Some(32 * 1024 * 1024))
+}
+
+// A slow multi-MiB upload can block a queued automatic Pong behind the whole
+// data frame. Keep one logical message but allow control frames between chunks.
+const WS_UPLOAD_CHUNK: usize = 16 * 1024;
+
+async fn send_ws_upload<S>(
+    writer: &mut S,
+    message: tungstenite::Message,
+) -> Result<(), tungstenite::Error>
+where
+    S: futures_util::Sink<tungstenite::Message, Error = tungstenite::Error> + Unpin,
+{
+    use tungstenite::protocol::frame::{
+        coding::{Data, OpCode},
+        Frame,
+    };
+    use tungstenite::Message;
+
+    if message.len() <= WS_UPLOAD_CHUNK {
+        return writer.send(message).await;
+    }
+    let mut opcode = match &message {
+        Message::Text(_) => Data::Text,
+        Message::Binary(_) => Data::Binary,
+        _ => return writer.send(message).await,
+    };
+    let mut data = message.into_data();
+    while !data.is_empty() {
+        let chunk = data.split_to(data.len().min(WS_UPLOAD_CHUNK));
+        let frame = Frame::message(chunk, OpCode::Data(opcode), data.is_empty());
+        writer.send(Message::Frame(frame)).await?;
+        opcode = Data::Continue;
+    }
+    Ok(())
+}
+
+// 重发过载请求时，处理响应的任务本身也会等待写入。保持读取，
+// 让 tungstenite 及时自动回复 Ping。通道有界，慢客户端仍会施加背压。
+async fn read_ws_upstream<S>(
+    mut reader: S,
+    tx: tokio::sync::mpsc::Sender<Result<tungstenite::Message, tungstenite::Error>>,
+) where
+    S: futures_util::Stream<Item = Result<tungstenite::Message, tungstenite::Error>> + Unpin,
+{
+    while let Some(msg) = reader.next().await {
+        if matches!(&msg, Ok(message) if message.is_ping()) {
+            continue;
+        }
+        let terminal = msg.as_ref().map_or(true, |message| message.is_close());
+        if tx.send(msg).await.is_err() || terminal {
+            break;
+        }
+    }
+}
+
+async fn close_failed_bridge<S>(client: &mut S, oversized: bool)
+where
+    S: futures_util::Sink<tungstenite::Message, Error = tungstenite::Error> + Unpin,
+{
+    use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+    let (code, reason) = if oversized {
+        (CloseCode::Size, "Request exceeds WebSocket size limit")
+    } else {
+        (CloseCode::Error, "Upstream connection interrupted")
+    };
+    let close = tungstenite::Message::Close(Some(CloseFrame { code, reason: reason.into() }));
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), client.send(close)).await;
+}
 
 /// 检测是否为 WebSocket 升级请求
 fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
@@ -9442,6 +9720,7 @@ async fn handle_websocket(
     let accept_key = tungstenite::handshake::derive_accept_key(ws_key.as_bytes());
 
     // 5. 提取 hyper upgrade handle（必须在返回 101 之前）
+    let preview_thread = tool_previews::thread_id(req.headers());
     let on_upgrade = hyper::upgrade::on(&mut req);
 
     // 6. 构建 101 响应，转发上游的响应 header（x-codex-turn-state 等）
@@ -9487,7 +9766,7 @@ async fn handle_websocket(
                 let mut client_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
                     io,
                     tungstenite::protocol::Role::Server,
-                    None,
+                    Some(client_ws_config()),
                 )
                 .await;
 
@@ -9513,7 +9792,7 @@ async fn handle_websocket(
                     "ws",
                     ws_account,
                     ws_meta,
-                    bridge_websockets(client_ws, upstream_ws, disconnect, state, socket_account_id),
+                    bridge_websockets(client_ws, upstream_ws, disconnect, state, socket_account_id, preview_thread),
                 )
                 .await;
                 println!("[Proxy] WebSocket 连接已关闭");
@@ -9530,6 +9809,7 @@ async fn handle_model_routed_websocket(
     mut req: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let model_hint = routing_hint_model(req.headers());
+    let preview_thread = tool_previews::thread_id(req.headers());
     let key = req
         .headers()
         .get("sec-websocket-key")
@@ -9552,11 +9832,17 @@ async fn handle_model_routed_websocket(
         let client = tokio_tungstenite::WebSocketStream::from_raw_socket(
             TokioIo::new(upgraded),
             tungstenite::protocol::Role::Server,
-            None,
+            Some(client_ws_config()),
         )
         .await;
-        bridge_antigravity_websocket(client, std::collections::VecDeque::new(), state, model_hint)
-            .await;
+        bridge_antigravity_websocket(
+            client,
+            std::collections::VecDeque::new(),
+            state,
+            model_hint,
+            preview_thread,
+        )
+        .await;
     });
     Ok(response)
 }
@@ -9922,6 +10208,7 @@ async fn bridge_websockets<S1, S2>(
     disconnect: Arc<tokio::sync::Notify>,
     state: Arc<ProxyState>,
     socket_account_id: Option<String>,
+    preview_thread: Option<String>,
 ) where
     S1: futures_util::Stream<Item = Result<tungstenite::Message, tungstenite::Error>>
         + futures_util::Sink<tungstenite::Message, Error = tungstenite::Error>
@@ -9935,16 +10222,18 @@ async fn bridge_websockets<S1, S2>(
     // the actual model-bearing frame arrives; deciding from frame 1 routes Gemini
     // into the already-open ChatGPT socket and leaves the Desktop turn hanging.
     let mut pending = std::collections::VecDeque::new();
+    let mut pending_bytes = 0usize;
     let detected_model = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         for _ in 0..16 {
             let message = client.next().await?;
+            pending_bytes += message.as_ref().map_or(0, |frame| frame.len());
             let model = message.as_ref().ok().and_then(ws_message_model);
             let terminal = message
                 .as_ref()
                 .map(|message| message.is_close())
                 .unwrap_or(true);
             pending.push_back(message);
-            if model.is_some() || terminal {
+            if model.is_some() || terminal || pending_bytes >= 32 * 1024 * 1024 {
                 return model;
             }
         }
@@ -9962,12 +10251,12 @@ async fn bridge_websockets<S1, S2>(
         .unwrap_or(false)
     {
         drop(upstream);
-        bridge_antigravity_websocket(client, pending, state, detected_model).await;
+        bridge_antigravity_websocket(client, pending, state, detected_model, preview_thread).await;
         return;
     }
 
-    let (mut client_write, mut client_read) = client.split();
-    let (mut upstream_write, mut upstream_read) = upstream.split();
+    let (mut client_write, client_read) = client.split();
+    let (upstream_write, upstream_read) = upstream.split();
 
     // 在桥接期间记录该 WS 会话用的 session_key（从 client→upstream 的请求消息里提取）
     // 用于在 response.completed 时记 affinity binding。
@@ -9996,64 +10285,20 @@ async fn bridge_websockets<S1, S2>(
     let throttle_account_id = socket_account_id.clone();
     let ws_identity = client_identity_for_account(&state, socket_account_id.as_deref());
 
-    // GPT/原生模型：把为识别模型缓冲的所有帧原样、按顺序送入旧上游。
-    while let Some(buffered_message) = pending.pop_front() {
-        match buffered_message {
-            Ok(message) if !message.is_close() => {
-                c2u_count_b.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if let tungstenite::Message::Text(ref text) = message {
-                    if let Some((model, session)) = crate::concurrency::ws_create_info(text) {
-                        crate::concurrency::ws_turn_begin(Some(&model), session.as_deref());
-                        if let Ok(mut turn) = integrity_turn.lock() {
-                            turn.on_create(&model);
-                        }
-                        if let Some(id) = socket_account_id.as_deref() {
-                            throttle_account(&state, id).await;
-                        }
-                    }
-                    if request_is_spark_model(text.as_bytes()) {
-                        ws_is_spark_w.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    if current_has_luna_reserve_for_request(&state, text.as_bytes()) {
-                        ws_is_luna_reserve_w.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    if let Some(session_key) = crate::session_affinity::extract_session_key(
-                        text.as_bytes(),
-                        &reqwest::header::HeaderMap::new(),
-                    ) {
-                        if let Ok(mut slot) = ws_session_key_w.lock() {
-                            *slot = Some(session_key);
-                        }
-                    }
-                }
-                let message = unify_ws_frame(message, &ws_identity);
-                if let Ok(mut retry) = overload_retry.lock() {
-                    retry.on_client_message(&message);
-                }
-                if upstream_write.send(message).await.is_err() {
-                    return;
-                }
-            }
-            Ok(message) => {
-                let _ = upstream_write.send(message).await;
-                return;
-            }
-            Err(_) => return,
-        }
-    }
-
     // 过载重发需要两个方向都能写上游。
     let upstream_write = tokio::sync::Mutex::new(upstream_write);
 
     let client_to_upstream = async {
+        // 首条请求往往包含完整历史。与后续消息共用发送流程，上传时也要读取上游 Ping。
+        let mut client_read = futures_util::stream::iter(pending).chain(client_read);
         while let Some(msg) = client_read.next().await {
             match msg {
                 Ok(msg) => {
                     let cnt = c2u_count_b.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if cnt == 1 {
                         println!(
-                            "[Proxy] WS bridge: 首帧 client→upstream ({})",
-                            describe_ws_msg(&msg)
+                            "[Proxy] WS bridge: 首帧 client→upstream ({} bytes)",
+                            msg.len()
                         );
                     }
                     if msg.is_close() {
@@ -10100,25 +10345,29 @@ async fn bridge_websockets<S1, S2>(
                         }
                     }
                     let msg = unify_ws_frame(msg, &ws_identity);
+                    let msg = tool_previews::frame(preview_thread.as_deref(), msg).await;
                     if let Ok(mut retry) = overload_retry.lock() {
                         retry.on_client_message(&msg);
                     }
-                    if let Err(e) = upstream_write.lock().await.send(msg).await {
+                    // 同一条消息的分片不能与过载重发的分片交错。
+                    if let Err(e) = send_ws_upload(&mut *upstream_write.lock().await, msg).await {
                         println!("[Proxy] WS bridge: upstream_write.send 失败: {}", e);
-                        break;
+                        return Some(false);
                     }
                 }
                 Err(e) => {
                     println!("[Proxy] WS bridge: client_read Err: {}", e);
-                    break;
+                    return matches!(e, tungstenite::Error::Capacity(_)).then_some(true);
                 }
             }
         }
+        None
     };
 
     let state_clone = state.clone();
     let ws_session_key_r = ws_session_key.clone();
-    let upstream_to_client = async {
+    let (tx, mut responses) = tokio::sync::mpsc::channel(1);
+    let forward_responses = async {
         // 跟踪本轮 response 状态，用于 mid-stream drop 时合成 response.completed
         //
         // 问题背景：codex Desktop 走 WS 看 chatgpt.com 的 Responses 流式输出。
@@ -10140,6 +10389,7 @@ async fn bridge_websockets<S1, S2>(
         let mut saw_any_output = false;
         let mut has_function_call = false;
         let mut forwarded_terminal_error = false;
+        let mut upstream_failed = false;
         // 本条 WS 上是否已观测到上游容量过载（server_is_overloaded / at capacity / slow_down）；
         // 过载后上游若直接 Close，绝不能被误计成「静默空响应」进而自动关闭「常规切号」。
         let mut saw_overloaded = false;
@@ -10148,7 +10398,7 @@ async fn bridge_websockets<S1, S2>(
         // 代理刚重发过：原响应随后还会补一条 response.failed（同一次过载拒绝的收尾），
         // 不能把它当成新的终止信号透传并关 WS，否则重发白做（12-03 实测）。
         let mut skip_trailing_failed = false;
-        while let Some(msg) = upstream_read.next().await {
+        while let Some(msg) = responses.recv().await {
             match msg {
                 Ok(msg) => {
                     let cnt = u2c_count_b.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -10275,7 +10525,7 @@ async fn bridge_websockets<S1, S2>(
                                     tungstenite::Message::Text(t) => crate::concurrency::ws_create_info(t),
                                     _ => None,
                                 };
-                                match upstream_write.lock().await.send(request).await {
+                                match send_ws_upload(&mut *upstream_write.lock().await, request).await {
                                     Ok(()) => {
                                         // 代理自己重发（客户端不知道）：记成新的一次尝试并标注。
                                         let (model, session) = resend_info.unwrap_or_default();
@@ -10436,6 +10686,7 @@ async fn bridge_websockets<S1, S2>(
                     }
                 }
                 Err(e) => {
+                    upstream_failed = true;
                     println!("[Proxy] WS bridge: upstream_read Err: {}", e);
                     break;
                 }
@@ -10453,7 +10704,11 @@ async fn bridge_websockets<S1, S2>(
             "[Proxy] WS bridge: upstream loop ended — frames={} response_id={:?} saw_completed={} has_function_call={}",
             frames, response_id, saw_completed, has_function_call
         );
-        if !forwarded_terminal_error && !saw_completed && !has_function_call && frames >= 20 {
+        // A transport failure is never proof of a completed response. Signal
+        // the break explicitly and let the client decide whether to resume.
+        if upstream_failed && !forwarded_terminal_error {
+            close_failed_bridge(&mut client_write, false).await;
+        } else if !forwarded_terminal_error && !saw_completed && !has_function_call && frames >= 20 {
             // 即使 response_id 没抓到，也合成一条（用 generated id）—— 反正 codex 看的是
             // type=response.completed 就当一轮 done，不会拒绝
             let rid = response_id.clone().unwrap_or_else(|| {
@@ -10512,8 +10767,20 @@ async fn bridge_websockets<S1, S2>(
         }
     };
 
+    let upstream_to_client = async {
+        tokio::pin!(forward_responses);
+        tokio::select! {
+            _ = &mut forward_responses => {}
+            // 上游关闭后仍需转发队列中的最后一条消息或错误。
+            _ = read_ws_upstream(upstream_read, tx) => forward_responses.await,
+        }
+    };
+
     tokio::select! {
-        _ = client_to_upstream => {
+        failure = client_to_upstream => {
+            if let Some(oversized) = failure {
+                close_failed_bridge(&mut client_write, oversized).await;
+            }
             println!(
                 "[Proxy] WS bridge 退出: client_to_upstream（c→u={} u→c={}）",
                 c2u_count.load(std::sync::atomic::Ordering::Relaxed),
@@ -10607,6 +10874,7 @@ async fn bridge_antigravity_websocket<S>(
     mut pending: std::collections::VecDeque<Result<tungstenite::Message, tungstenite::Error>>,
     state: Arc<ProxyState>,
     mut model_hint: Option<String>,
+    preview_thread: Option<String>,
 ) where
     S: futures_util::Stream<Item = Result<tungstenite::Message, tungstenite::Error>>
         + futures_util::Sink<tungstenite::Message, Error = tungstenite::Error>
@@ -10632,8 +10900,12 @@ async fn bridge_antigravity_websocket<S>(
         if let Some(model) = message.as_ref().ok().and_then(ws_message_model) {
             model_hint = Some(model);
         }
+        let message = match message {
+            Ok(frame) => tool_previews::frame(preview_thread.as_deref(), frame).await,
+            Err(_) => break,
+        };
         match message {
-            Ok(tungstenite::Message::Text(text)) => {
+            tungstenite::Message::Text(text) => {
                 if let Err(error) = execute_antigravity_ws_frame(
                     &http,
                     proxy_port,
@@ -10657,15 +10929,14 @@ async fn bridge_antigravity_websocket<S>(
                     break;
                 }
             }
-            Ok(tungstenite::Message::Ping(payload)) => {
+            tungstenite::Message::Ping(payload) => {
                 let _ = client.send(tungstenite::Message::Pong(payload)).await;
             }
-            Ok(tungstenite::Message::Close(frame)) => {
+            tungstenite::Message::Close(frame) => {
                 let _ = client.send(tungstenite::Message::Close(frame)).await;
                 break;
             }
-            Ok(_) => {}
-            Err(_) => break,
+            _ => {}
         }
     }
 }
@@ -10717,6 +10988,7 @@ where
     }
     let response = http
         .post(format!("http://127.0.0.1:{proxy_port}/v1/responses"))
+        .header(PREVIEWS_CHECKED, "1")
         .header("content-type", "application/json")
         .json(&body)
         .send()
@@ -10943,6 +11215,7 @@ async fn handle_chat_completions_relay_websocket(
     let accept_key = tungstenite::handshake::derive_accept_key(ws_key.as_bytes());
     let on_upgrade = hyper::upgrade::on(&mut req);
     let req_headers = req.headers().clone();
+    let preview_thread = tool_previews::thread_id(&req_headers);
 
     let response = Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -10965,7 +11238,7 @@ async fn handle_chat_completions_relay_websocket(
         let mut client_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
             io,
             tungstenite::protocol::Role::Server,
-            None,
+            Some(client_ws_config()),
         )
         .await;
         println!("[Proxy] chat_completions Relay WS 适配器已连接");
@@ -11001,6 +11274,7 @@ async fn handle_chat_completions_relay_websocket(
                     break;
                 }
             };
+            let msg = tool_previews::frame(preview_thread.as_deref(), msg).await;
             // DEBUG: print every message type received
             let kind = match &msg {
                 tungstenite::Message::Text(t) => format!("Text({}B)", t.len()),
@@ -11013,10 +11287,6 @@ async fn handle_chat_completions_relay_websocket(
             println!("[Proxy] chat relay WS 收到 client msg: {}", kind);
             match msg {
                 tungstenite::Message::Text(text) => {
-                    println!(
-                        "[Proxy] chat relay WS Text preview: {}",
-                        &text[..text.len().min(180)]
-                    );
                     if let Err(e) = handle_chat_relay_ws_text(
                         &state,
                         &relay,
@@ -11791,6 +12061,580 @@ fn error_response(status: StatusCode, message: &str) -> Response<ProxyBody> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn ws_upload_answers_ping_before_finishing_one_large_message() {
+        use tokio_tungstenite::WebSocketStream;
+        use tungstenite::{protocol::Role, Message};
+
+        for binary in [false, true] {
+            let (a, b) = tokio::io::duplex(1024);
+            let proxy = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+            let mut peer = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+            let (mut writer, reader) = proxy.split();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            // The first fragment ends inside a multibyte character.
+            let text = format!(
+                "{}界{}",
+                "x".repeat(WS_UPLOAD_CHUNK - 1),
+                "y".repeat(4 * WS_UPLOAD_CHUNK)
+            );
+            let original = if binary {
+                Message::Binary(text.into_bytes().into())
+            } else {
+                Message::Text(text.into())
+            };
+            let upload = original.clone();
+            let bridge = async {
+                let send = send_ws_upload(&mut writer, upload);
+                tokio::pin!(send);
+                // Stall the writer before injecting the server's control frame.
+                assert!(futures_util::poll!(&mut send).is_pending());
+                tokio::select! {
+                    result = &mut send => result.unwrap(),
+                    _ = read_ws_upstream(reader, tx) => panic!("upstream disconnected during upload"),
+                }
+                assert!(
+                    rx.try_recv().is_err(),
+                    "Ping must stay on the upstream connection"
+                );
+            };
+            let server = async {
+                let ping = Bytes::from_static(b"probe");
+                peer.send(Message::Ping(ping.clone())).await.unwrap();
+                let first = peer.next().await.unwrap().unwrap();
+                assert!(
+                    matches!(first, Message::Pong(ref data) if data == &ping),
+                    "the whole upload blocked the keepalive reply"
+                );
+                assert_eq!(peer.next().await.unwrap().unwrap(), original);
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(bridge, server);
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_upstream_forwards_data_and_terminal_frame_in_order() {
+        use tungstenite::Message;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let source =
+            futures_util::stream::iter([Ok(Message::text("response")), Ok(Message::Close(None))]);
+        let pump = read_ws_upstream(source, tx);
+        let receive = async {
+            assert_eq!(rx.recv().await.unwrap().unwrap(), Message::text("response"));
+            assert!(matches!(rx.recv().await, Some(Ok(Message::Close(None)))));
+            assert!(rx.recv().await.is_none());
+        };
+        tokio::join!(pump, receive);
+    }
+
+    #[tokio::test]
+    async fn local_ws_accepts_history_frames_and_signals_capacity_errors() {
+        use tokio_tungstenite::WebSocketStream;
+        use tungstenite::protocol::{frame::coding::CloseCode, Role};
+        let config = client_ws_config();
+        assert_eq!(config.max_frame_size, Some(32 * 1024 * 1024));
+        assert_eq!(config.max_message_size, tungstenite::protocol::WebSocketConfig::default().max_message_size);
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let mut server = WebSocketStream::from_raw_socket(a, Role::Server, Some(config)).await;
+        let mut client = WebSocketStream::from_raw_socket(b, Role::Client, None).await;
+        let len = 16 * 1024 * 1024 + 1;
+        let (sent, received) = tokio::join!(
+            client.send(tungstenite::Message::binary(vec![0; len])),
+            server.next()
+        );
+        sent.unwrap();
+        assert_eq!(received.unwrap().unwrap().len(), len);
+        close_failed_bridge(&mut server, true).await;
+        let Some(Ok(tungstenite::Message::Close(Some(frame)))) = client.next().await else {
+            panic!("expected an explicit close frame");
+        };
+        assert_eq!(frame.code, CloseCode::Size);
+    }
+
+    fn models_gzip_fixture(body: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(body).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn models_transport_augmented_catalog_requires_full_body() {
+        let mut inbound = hyper::HeaderMap::new();
+        let conditions = [
+            ("if-none-match", "W/\"native-revision\""),
+            ("if-modified-since", "Mon, 01 Dec 2025 12:00:00 GMT"),
+            ("if-match", "\"native-revision\""),
+            ("if-unmodified-since", "Mon, 01 Dec 2025 12:00:00 GMT"),
+            ("if-range", "\"native-revision\""),
+            ("range", "bytes=0-9"),
+        ];
+        for (name, value) in conditions {
+            inbound.insert(name, value.parse().unwrap());
+        }
+        inbound.append("if-none-match", "\"another-revision\"".parse().unwrap());
+        inbound.insert("accept", "application/json".parse().unwrap());
+        inbound.insert("user-agent", "catalog-test".parse().unwrap());
+        inbound.insert("authorization", "Bearer downstream-fixture".parse().unwrap());
+        inbound.insert("cookie", "session=fixture".parse().unwrap());
+        let native = build_upstream_headers(&inbound, CHATGPT_HOST);
+        let augmented = build_augmented_models_headers(&inbound, CHATGPT_HOST);
+        for (name, _) in conditions {
+            assert_eq!(native.get_all(name), inbound.get_all(name));
+            assert!(
+                !augmented.contains_key(name),
+                "native condition survived: {name}"
+            );
+        }
+        for (name, expected) in [
+            ("accept", "application/json"),
+            ("user-agent", "catalog-test"),
+            ("host", CHATGPT_HOST),
+            ("accept-encoding", "identity"),
+        ] {
+            assert_eq!(augmented[name], expected);
+        }
+        assert!(!augmented.contains_key("authorization"));
+        assert!(!augmented.contains_key("cookie"));
+    }
+
+    #[tokio::test]
+    async fn models_transport_augmented_refresh_does_not_reuse_native_304() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = service_fn(|req: Request<Incoming>| async move {
+                let unchanged = req.headers().contains_key("if-none-match")
+                    || req.headers().contains_key("if-modified-since");
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(if unchanged { 304 } else { 200 })
+                        .header("content-type", "application/json")
+                        .header("etag", "W/\"native-revision\"")
+                        .header("last-modified", "Mon, 01 Dec 2025 12:00:00 GMT")
+                        .body(Full::new(if unchanged {
+                            Bytes::new()
+                        } else {
+                            Bytes::from_static(br#"{"models":[{"slug":"native-model"}]}"#)
+                        }))
+                        .unwrap(),
+                )
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .http1_only()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}/models");
+        let native = client.get(&url).send().await.unwrap();
+        assert_eq!(native.status(), StatusCode::OK);
+        let mut refresh = hyper::HeaderMap::new();
+        refresh.insert("if-none-match", native.headers()["etag"].clone());
+        refresh.insert("if-modified-since", native.headers()["last-modified"].clone());
+        native.bytes().await.unwrap();
+        let cached = client
+            .get(&url)
+            .headers(build_upstream_headers(&refresh, &addr.to_string()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        assert!(cached.bytes().await.unwrap().is_empty());
+        let augmented = client
+            .get(&url)
+            .headers(build_augmented_models_headers(&refresh, &addr.to_string()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(augmented.status(), StatusCode::OK);
+        let catalog: serde_json::Value = augmented.json().await.unwrap();
+        assert_eq!(catalog["models"][0]["slug"], "native-model");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn models_transport_decoded_cache_metadata_stays_consistent_on_304() {
+        let body = br#"{"models":[]}"#;
+        for etag in ["\"native-revision\"", "W/\"native-revision\""] {
+            let upstream = Response::builder()
+                .header("content-encoding", "gzip")
+                .header("etag", etag)
+                .body(models_gzip_fixture(body))
+                .unwrap()
+                .into();
+            let decoded = decode_models_response(upstream).await.unwrap();
+            assert_eq!(decoded.headers()["etag"], "W/\"native-revision\"");
+            assert_eq!(decoded.bytes().await.unwrap().as_ref(), body);
+            for encoding in [None, Some("gzip")] {
+                let mut builder = Response::builder()
+                    .status(304)
+                    .header("etag", etag)
+                    .header("cache-control", "private, max-age=60")
+                    .header("content-length", "123");
+                if let Some(encoding) = encoding {
+                    builder = builder.header("content-encoding", encoding);
+                }
+                let upstream = builder.body(Vec::new()).unwrap().into();
+                let decoded = decode_models_response(upstream).await.unwrap();
+                let (headers, body) = buffer_upstream_response(decoded).await.unwrap();
+                let forwarded =
+                    response_builder_with_upstream_headers(StatusCode::NOT_MODIFIED, &headers)
+                        .body(full_body(body))
+                        .unwrap();
+                assert_eq!(forwarded.status(), StatusCode::NOT_MODIFIED);
+                assert_eq!(forwarded.headers()["etag"], "W/\"native-revision\"");
+                assert_eq!(forwarded.headers()["cache-control"], "private, max-age=60");
+                assert!(!forwarded.headers().contains_key("content-encoding"));
+                assert!(!forwarded.headers().contains_key("content-length"));
+                assert!(forwarded
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn models_transport_decodes_gzip_and_preserves_etag() {
+        let body = br#"{"models":[{"slug":"fixture-model"}]}"#;
+        let compressed = models_gzip_fixture(body);
+        let upstream: reqwest::Response = Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .header("content-encoding", "gzip")
+            .header("content-length", compressed.len())
+            .header("etag", "W/\"catalog-revision\"")
+            .header("cache-control", "private, no-store")
+            .body(compressed)
+            .unwrap()
+            .into();
+        let decoded = decode_models_response(upstream).await.unwrap();
+        assert_eq!(decoded.headers()["etag"], "W/\"catalog-revision\"");
+        assert_eq!(decoded.headers()["cache-control"], "private, no-store");
+        assert!(!decoded.headers().contains_key("content-encoding"));
+        assert!(!decoded.headers().contains_key("content-length"));
+        let headers = decoded.headers().clone();
+        let decoded_body = decoded.bytes().await.unwrap();
+        assert_eq!(decoded_body.as_ref(), body);
+        // The JSON capacity inspection must not discard catalog freshness metadata.
+        let forwarded = response_builder_with_upstream_headers(StatusCode::OK, &headers)
+            .body(full_body(decoded_body))
+            .unwrap();
+        assert_eq!(forwarded.headers()["etag"], "W/\"catalog-revision\"");
+        assert_eq!(forwarded.headers()["cache-control"], "private, no-store");
+        assert_eq!(
+            forwarded
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            body
+        );
+    }
+
+    #[tokio::test]
+    async fn models_transport_keeps_uncompressed_status_and_body() {
+        for encoding in [None, Some("identity")] {
+            let mut builder = Response::builder()
+                .status(503)
+                .header("retry-after", "7")
+                .header("etag", "\"identity-revision\"");
+            if let Some(encoding) = encoding {
+                builder = builder.header("content-encoding", encoding);
+            }
+            let upstream: reqwest::Response = builder.body("fixture failure").unwrap().into();
+            let decoded = decode_models_response(upstream).await.unwrap();
+            assert_eq!(decoded.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(decoded.headers()["retry-after"], "7");
+            assert_eq!(decoded.headers()["etag"], "\"identity-revision\"");
+            assert_eq!(decoded.bytes().await.unwrap().as_ref(), b"fixture failure");
+        }
+    }
+
+    #[tokio::test]
+    async fn models_transport_rejects_unsupported_encoding_and_large_wire_body() {
+        let unsupported: reqwest::Response = Response::builder()
+            .header("content-encoding", "br")
+            .body("fixture")
+            .unwrap()
+            .into();
+        assert!(decode_models_response(unsupported).await.is_err());
+        let oversized: reqwest::Response = Response::builder()
+            .header("content-encoding", "gzip")
+            .body(vec![0_u8; MODELS_COMPRESSED_LIMIT + 1])
+            .unwrap()
+            .into();
+        let error = decode_models_response(oversized).await.unwrap_err();
+        assert!(error.contains("exceeds size limit"));
+    }
+
+    #[tokio::test]
+    async fn models_transport_propagates_body_read_errors() {
+        let stream = futures_util::stream::iter([Err::<Bytes, _>(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "fixture interrupted",
+        ))]);
+        let upstream: reqwest::Response = Response::builder()
+            .header("content-encoding", "gzip")
+            .body(reqwest::Body::wrap_stream(stream))
+            .unwrap()
+            .into();
+        assert!(decode_models_response(upstream).await.is_err());
+    }
+
+    #[test]
+    fn models_transport_rejects_truncated_and_oversized_gzip() {
+        let mut raw = models_gzip_fixture(br#"{"models":[]}"#);
+        raw.truncate(raw.len() - 4);
+        assert!(decode_models_gzip(&raw).is_err());
+        let oversized = models_gzip_fixture(&vec![b'x'; MODELS_DECODED_LIMIT + 1]);
+        assert!(decode_models_gzip(&oversized).is_err());
+    }
+
+    #[test]
+    fn models_transport_only_negotiates_gzip_for_native_catalog() {
+        let url = "https://chatgpt.com/backend-api/codex/models?client_version=fixture";
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert!(is_chatgpt_models_request(&Method::GET, url, &headers));
+        for method in [Method::POST, Method::HEAD, Method::OPTIONS] {
+            assert!(!is_chatgpt_models_request(&method, url, &headers));
+        }
+        for url in [
+            "https://chatgpt.com/backend-api/codex/responses",
+            "https://chatgpt.com/backend-api/codex/responses/compact",
+            "https://fixture.invalid/backend-api/codex/models",
+            "http://chatgpt.com/backend-api/codex/models",
+            "https://chatgpt.com:8443/backend-api/codex/models",
+            "https://chatgpt.com/backend-api/codex/models/",
+        ] {
+            assert!(!is_chatgpt_models_request(&Method::GET, url, &headers));
+        }
+        headers.insert("range", "bytes=0-9".parse().unwrap());
+        assert!(!is_chatgpt_models_request(&Method::GET, url, &headers));
+    }
+
+    #[tokio::test]
+    async fn models_transport_keeps_bodyless_statuses_and_cache_metadata() {
+        for status in [204, 205] {
+            let upstream: reqwest::Response = Response::builder()
+                .status(status)
+                .header("content-encoding", "gzip")
+                .header("etag", "\"fixture-revision\"")
+                .header("cache-control", "private, max-age=60")
+                .body(Vec::new())
+                .unwrap()
+                .into();
+            let decoded = decode_models_response(upstream).await.unwrap();
+            assert_eq!(decoded.status().as_u16(), status);
+            assert_eq!(decoded.headers()["content-encoding"], "gzip");
+            assert_eq!(decoded.headers()["etag"], "\"fixture-revision\"");
+            assert_eq!(decoded.headers()["cache-control"], "private, max-age=60");
+            assert!(decoded.bytes().await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn models_transport_decodes_error_statuses_without_reclassifying_them() {
+        for status in [401, 403, 429, 502, 503] {
+            let upstream: reqwest::Response = Response::builder()
+                .status(status)
+                .header("content-encoding", "GZip")
+                .header("content-type", "application/problem+json")
+                .header("retry-after", "7")
+                .body(models_gzip_fixture(br#"{"error":"fixture"}"#))
+                .unwrap()
+                .into();
+            let decoded = decode_models_response(upstream).await.unwrap();
+            assert_eq!(decoded.status().as_u16(), status);
+            assert_eq!(decoded.headers()["retry-after"], "7");
+            assert_eq!(
+                decoded.headers()["content-type"],
+                "application/problem+json"
+            );
+            assert_eq!(
+                decoded.bytes().await.unwrap().as_ref(),
+                br#"{"error":"fixture"}"#
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn models_transport_rejects_stacked_encodings_and_partial_gzip() {
+        for encodings in [vec!["gzip, br"], vec!["gzip", "br"], vec!["gzip", "gzip"]] {
+            let mut builder = Response::builder();
+            for encoding in encodings {
+                builder = builder.header("content-encoding", encoding);
+            }
+            let upstream = builder
+                .body(models_gzip_fixture(b"fixture"))
+                .unwrap()
+                .into();
+            assert!(decode_models_response(upstream).await.is_err());
+        }
+        let partial = Response::builder()
+            .status(206)
+            .header("content-encoding", "gzip")
+            .header("content-range", "bytes 0-3/100")
+            .body(models_gzip_fixture(b"part"))
+            .unwrap()
+            .into();
+        assert!(decode_models_response(partial).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn models_transport_bounds_identity_and_chunked_bodies() {
+        for (encoding, limit) in [
+            ("identity", MODELS_DECODED_LIMIT),
+            ("gzip", MODELS_COMPRESSED_LIMIT),
+        ] {
+            let stream = futures_util::stream::iter([
+                Ok::<_, std::io::Error>(Bytes::from(vec![0_u8; limit])),
+                Ok(Bytes::from_static(b"x")),
+            ]);
+            let upstream = Response::builder()
+                .header("content-encoding", encoding)
+                .body(reqwest::Body::wrap_stream(stream))
+                .unwrap()
+                .into();
+            let error = decode_models_response(upstream).await.unwrap_err();
+            assert!(error.contains("exceeds size limit"));
+        }
+        let upstream = Response::builder()
+            .body(vec![0_u8; MODELS_DECODED_LIMIT + 1])
+            .unwrap()
+            .into();
+        assert!(decode_models_response(upstream).await.is_err());
+        let upstream = Response::builder()
+            .body(vec![0_u8; MODELS_DECODED_LIMIT])
+            .unwrap()
+            .into();
+        let decoded = decode_models_response(upstream).await.unwrap();
+        assert_eq!(decoded.bytes().await.unwrap().len(), MODELS_DECODED_LIMIT);
+    }
+
+    #[test]
+    fn models_transport_checks_gzip_integrity_members_and_exact_decoded_limit() {
+        let raw = models_gzip_fixture(&vec![b'x'; MODELS_DECODED_LIMIT]);
+        assert_eq!(
+            decode_models_gzip(&raw).unwrap().len(),
+            MODELS_DECODED_LIMIT
+        );
+        let mut raw = models_gzip_fixture(b"first");
+        raw.extend(models_gzip_fixture(b"second"));
+        assert_eq!(decode_models_gzip(&raw).unwrap(), b"firstsecond");
+        raw.push(0);
+        assert!(decode_models_gzip(&raw).is_err());
+        let mut corrupt = models_gzip_fixture(b"fixture");
+        let crc_offset = corrupt.len() - 8;
+        corrupt[crc_offset] ^= 1;
+        assert!(decode_models_gzip(&corrupt).is_err());
+    }
+
+    #[tokio::test]
+    async fn models_transport_interrupted_inspection_returns_502() {
+        for status in [200, 502] {
+            let stream = futures_util::stream::iter([
+                Ok(Bytes::from_static(b"{\"partial\":")),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "fixture interrupted",
+                )),
+            ]);
+            let upstream = Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(reqwest::Body::wrap_stream(stream))
+                .unwrap()
+                .into();
+            let error = buffer_upstream_response(upstream).await.unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+            let body = error.into_body().collect().await.unwrap().to_bytes();
+            assert!(!body.is_empty());
+            assert!(!body.starts_with(b"{\"partial\":"));
+        }
+    }
+
+    #[tokio::test]
+    async fn models_transport_inspection_preserves_body_status_and_content_type() {
+        let upstream = Response::builder()
+            .status(502)
+            .header("content-type", "text/plain")
+            .header("cache-control", "no-store")
+            .body("fixture unavailable")
+            .unwrap()
+            .into();
+        let (headers, body) = buffer_upstream_response(upstream).await.unwrap();
+        let forwarded = response_builder_with_upstream_headers(StatusCode::BAD_GATEWAY, &headers)
+            .body(full_body(body))
+            .unwrap();
+        assert_eq!(forwarded.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(forwarded.headers()["content-type"], "text/plain");
+        assert_eq!(forwarded.headers()["cache-control"], "no-store");
+        assert_eq!(
+            forwarded.into_body().collect().await.unwrap().to_bytes(),
+            "fixture unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn models_transport_shared_headers_do_not_buffer_sse() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("content-type", "text/event-stream".parse().unwrap());
+        let rest = futures_util::stream::pending::<Result<Bytes, reqwest::Error>>().boxed();
+        let response = build_stream_response_from_parts(
+            StatusCode::OK,
+            headers,
+            Bytes::from_static(b"data: fixture\n\n"),
+            rest,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        let mut body = response.into_body();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.into_data().unwrap(), "data: fixture\n\n");
+    }
+
+    #[test]
+    fn models_transport_buffered_headers_drop_old_framing() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("content-length", "123".parse().unwrap());
+        headers.insert("transfer-encoding", "chunked".parse().unwrap());
+        headers.insert("connection", "keep-alive".parse().unwrap());
+        headers.insert("etag", "\"revision\"".parse().unwrap());
+        headers.insert("set-cookie", "session=fixture".parse().unwrap());
+        headers.insert("chatgpt-account-id", "fixture-account".parse().unwrap());
+        let response = response_builder_with_upstream_headers(StatusCode::OK, &headers)
+            .body(())
+            .unwrap();
+        assert_eq!(response.headers()["etag"], "\"revision\"");
+        assert!(!response.headers().contains_key("content-length"));
+        assert!(!response.headers().contains_key("transfer-encoding"));
+        assert!(!response.headers().contains_key("connection"));
+        assert!(!response.headers().contains_key("set-cookie"));
+        assert!(!response.headers().contains_key("chatgpt-account-id"));
+    }
+
     #[test]
     fn empty_streak_switches_after_threshold_with_global_gap() {
         let mut s = EmptyStreaks::default();
@@ -12024,6 +12868,10 @@ mod tests {
         store.current = Some(ids[0].clone());
         store.settings.proxy_threshold_5h = 0;
         store.settings.proxy_threshold_weekly = 0;
+        // A newly added account is not eligible until text rotation is enabled.
+        store.accounts.get_mut(&ids[1]).unwrap().text_auto_switch_enabled = false;
+        assert!(exhausted_current_candidate(&store).is_none());
+        store.accounts.get_mut(&ids[1]).unwrap().text_auto_switch_enabled = true;
         assert_eq!(exhausted_current_candidate(&store), Some((ids[0].clone(), ids[1].clone())));
         // The only healthy replacement may be the protected phone anchor.
         store.accounts.get_mut(&ids[1]).unwrap().is_session_anchor = true;

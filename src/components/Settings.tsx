@@ -4,6 +4,8 @@ import { Palette, Server, Monitor, Wrench, Save, Github, Radio, Smartphone, Sear
 import { Account, effectiveKind } from '../hooks/useAccounts';
 import { formatPlanLabel } from '../utils/planLabel';
 import './Settings.css';
+import { GraphicsSettings } from './GraphicsSettings';
+import { ToolPreviews, type PreviewSettings } from './ToolPreviews';
 import { isMacOS } from '../platform';
 import { appLocales, getActiveLocale, SOURCE_LOCALE_CODE } from '../i18n';
 import { AnchorRecoveryPanel } from './AnchorRecoveryPanel';
@@ -113,6 +115,9 @@ export function Settings({ accounts = [], onSetSessionAnchor }: SettingsProps = 
         client_owns_current: false,
         skills_auto_pull: false,
     });
+    const [previews, setPreviews] = useState<PreviewSettings>();
+    const [previewError, setPreviewError] = useState(false);
+    const [previewDirty, setPreviewDirty] = useState(false);
     const [saving, setSaving] = useState(false);
     const [repairing, setRepairing] = useState(false);
     const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -147,6 +152,7 @@ export function Settings({ accounts = [], onSetSessionAnchor }: SettingsProps = 
     useEffect(() => {
         loadSettings();
         void loadAutostart();
+        invoke<PreviewSettings>('get_tool_previews').then(setPreviews).catch(() => setPreviewError(true));
     }, []);
 
     const loadAutostart = async () => {
@@ -187,6 +193,10 @@ export function Settings({ accounts = [], onSetSessionAnchor }: SettingsProps = 
         setMessage(null);
         try {
             await invoke('update_settings', { settings });
+            if (previews && previewDirty) {
+                await invoke('save_tool_previews', { settings: previews });
+                setPreviewDirty(false);
+            }
             setMessage({ type: 'success', text: '✅ 设置已保存' });
             setTimeout(() => setMessage(null), 3000);
         } catch (e) {
@@ -371,6 +381,7 @@ export function Settings({ accounts = [], onSetSessionAnchor }: SettingsProps = 
                         <option value="agate">玛瑙绿</option>
                     </select>
                 </div>
+                <GraphicsSettings />
             </div>
 
             <div className="settings-section">
@@ -665,6 +676,15 @@ export function Settings({ accounts = [], onSetSessionAnchor }: SettingsProps = 
                     )
                 }
             </div >
+
+            {previewError && <p role="alert">无法加载图像优化设置。</p>}
+            {previews && <fieldset className="preview-fields" disabled={saving}>
+                <ToolPreviews proxyEnabled={settings.proxy_enabled} value={previews} onChange={next => {
+                    setPreviews(next);
+                    setPreviewDirty(true);
+                }} />
+                {previewDirty && <p className="setting-desc" role="status">点击“保存设置”后，图像优化设置将从下一次请求开始生效，无需重启。</p>}
+            </fieldset>}
 
             <div className="settings-section">
                 <h3><Monitor size={16} /> IDE 重载</h3>

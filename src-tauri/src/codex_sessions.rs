@@ -331,3 +331,577 @@ mod tests {
         assert_eq!(cleaned.chars().count(), 200);
     }
 }
+
+#[derive(Serialize)]
+pub struct PreviewChat {
+    id: String,
+    name: String,
+    project: Option<String>,
+    index_only: bool,
+    archived: bool,
+    profiles: Vec<String>,
+}
+
+fn rollout_id(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    let id = stem.get(stem.len().checked_sub(36)?..)?;
+    uuid::Uuid::parse_str(id).ok()?;
+    Some(id)
+}
+
+// Read only session metadata. A rollout may contain hundreds of MB of screenshots.
+fn project_from_head(path: &Path) -> Option<String> {
+    use std::io::Read;
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut head = String::new();
+    BufReader::new(file)
+        .take(512 * 1024)
+        .read_line(&mut head)
+        .ok()?;
+    let row: serde_json::Value = serde_json::from_str(&head).ok()?;
+    if row["type"] != "session_meta" || row["payload"]["id"].as_str()? != rollout_id(path)? {
+        return None;
+    }
+    row["payload"]["cwd"].as_str().map(String::from)
+}
+
+// A GUI app and an IDE may inherit different environments. Only inspect
+// recognized Codex roots and additional directories explicitly picked by the user.
+#[derive(Default, Serialize)]
+pub struct PreviewDiscovery {
+    chats: Vec<PreviewChat>,
+    profiles: Vec<String>,
+    profile_found: bool,
+    unreadable: bool,
+    missing_homes: Vec<String>,
+}
+
+// Check only well-known Codex paths, never crawl an application's data tree.
+#[cfg(target_os = "linux")]
+fn linux_profile_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for dir in [dirs::config_dir(), dirs::data_dir()].into_iter().flatten() {
+        paths.push(dir.join("codex"));
+    }
+    for (parent, suffixes) in [
+        (".var/app", &[".codex", "config/codex", "data/codex"][..]),
+        ("snap", &["current/.codex", "common/.codex"][..]),
+    ] {
+        if let Ok(apps) = fs::read_dir(home.join(parent)) {
+            for app in apps
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            {
+                paths.extend(suffixes.iter().map(|suffix| app.path().join(suffix)));
+            }
+        }
+    }
+    paths.retain(|p| p.join("session_index.jsonl").is_file() || p.join("sessions").is_dir());
+    paths.sort();
+    paths
+}
+
+// Some clients retain only the ID and name in session_index.jsonl. Look up
+// only the cwd and archive flag for known IDs. The optional state database must never be created,
+// migrated or queried for prompts. Unknown or locked schemas are harmless.
+fn project_database(root: &Path) -> Option<rusqlite::Connection> {
+    use rusqlite::{config::DbConfig, Connection, OpenFlags};
+    let path = fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.file_name();
+            let version = file
+                .to_str()?
+                .strip_prefix("state_")?
+                .strip_suffix(".sqlite")?
+                .parse::<u32>()
+                .ok()?;
+            entry
+                .file_type()
+                .ok()?
+                .is_file()
+                .then(|| (version, entry.path()))
+        })
+        .max_by_key(|(version, _)| *version)?
+        .1;
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .ok()?;
+    db.busy_timeout(std::time::Duration::ZERO).ok()?;
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+        .ok()?;
+    db.query_row("SELECT 1 FROM sqlite_schema WHERE name='threads' AND type='table' AND sql LIKE 'CREATE TABLE %'", [], |_| Ok(())).ok()?;
+    Some(db)
+}
+
+const PROJECT_QUERY: &str =
+    "SELECT CASE WHEN length(cwd) BETWEEN 1 AND 32768 THEN cwd END, archived
+     FROM threads WHERE id=?1 LIMIT 1";
+
+fn stored_metadata(stmt: &mut rusqlite::Statement<'_>, id: &str) -> Option<(Option<String>, bool)> {
+    stmt.query_row([id], |row| {
+        let cwd = row
+            .get::<_, Option<String>>(0)?
+            .filter(|s| !s.trim().is_empty());
+        Ok((cwd, row.get::<_, bool>(1)?))
+    })
+    .ok()
+}
+
+fn preview_roots(extra: &[String], status: &mut PreviewDiscovery) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty()) {
+        roots.push(PathBuf::from(dir));
+    }
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join(".codex"));
+        #[cfg(target_os = "linux")]
+        roots.extend(linux_profile_dirs(&home));
+        if let Ok(entries) = fs::read_dir(home.join(".codex-switcher/codex-launch")) {
+            roots.extend(
+                entries
+                    .flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .map(|e| e.path()),
+            );
+        }
+    }
+    roots.extend(extra.iter().map(PathBuf::from).filter(|p| p.is_absolute()));
+    let mut seen = std::collections::HashSet::new();
+    roots.retain(|p| {
+        if !seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone())) {
+            return false;
+        }
+        let mut found = false;
+        for (name, dir) in [("sessions", true), ("session_index.jsonl", false)] {
+            let path = p.join(name);
+            let result = if dir {
+                fs::read_dir(path).map(|_| ())
+            } else {
+                path.symlink_metadata().and_then(|m| {
+                    if !m.is_file() {
+                        return Err(std::io::ErrorKind::InvalidInput.into());
+                    }
+                    fs::File::open(path).map(|_| ())
+                })
+            };
+            match result {
+                Ok(()) => found = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => status.unreadable = true,
+            }
+        }
+        if !found && extra.iter().any(|s| Path::new(s) == p) {
+            status.missing_homes.push(p.to_string_lossy().into_owned());
+        }
+        status.profile_found |= found;
+        found
+    });
+    roots
+}
+
+// A copied profile can contain the same thread under a different project.
+// A project rule must never depend on filesystem enumeration order.
+fn unique_project(mut paths: impl Iterator<Item = String>) -> Option<String> {
+    let first = paths.next()?;
+    paths.all(|path| path == first).then_some(first)
+}
+
+fn active_project(root: &Path, id: &str) -> Option<String> {
+    let stored = project_database(root).and_then(|db| {
+        let mut stmt = db.prepare(PROJECT_QUERY).ok()?;
+        stored_metadata(&mut stmt, id)
+    });
+    if matches!(stored, Some((_, true))) {
+        return None;
+    }
+    let file = walk_jsonl(&root.join("sessions"))
+        .into_iter()
+        .filter(|path| rollout_id(path) == Some(id))
+        .max();
+    let cwd = stored.and_then(|(cwd, _)| cwd);
+    if let Some(path) = file {
+        return project_from_head(&path).or(cwd);
+    }
+    let project = cwd?;
+    if let Ok(files) = fs::read_dir(root.join("archived_sessions")) {
+        if files
+            .flatten()
+            .any(|entry| is_archive(&entry) && rollout_id(&entry.path()) == Some(id))
+        {
+            return None;
+        }
+    }
+    Some(project)
+}
+
+fn is_archive(entry: &fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|t| t.is_file())
+        && entry.file_name().to_string_lossy().starts_with("rollout-")
+        && entry.path().extension().is_some_and(|ext| ext == "jsonl")
+}
+
+pub fn session_project(id: &str, extra: &[String]) -> Option<String> {
+    uuid::Uuid::parse_str(id).ok()?;
+    let roots = preview_roots(extra, &mut PreviewDiscovery::default());
+    unique_project(roots.iter().filter_map(|root| active_project(root, id)))
+}
+
+fn preview_chats(root: &Path, unreadable: &mut bool) -> Vec<PreviewChat> {
+    let mut names = std::collections::HashMap::new();
+    let index = root.join("session_index.jsonl");
+    if let Some(file) = index
+        .symlink_metadata()
+        .ok()
+        .filter(|m| m.is_file())
+        .and_then(|_| fs::File::open(&index).ok())
+    {
+        for (order, row) in BufReader::new(file).lines().enumerate() {
+            let Ok(line) = row else {
+                *unreadable = true;
+                break;
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(row) = serde_json::from_str::<serde_json::Value>(&line) {
+                if let (Some(id), Some(name)) = (row["id"].as_str(), row["thread_name"].as_str()) {
+                    if uuid::Uuid::parse_str(id).is_ok() {
+                        names.insert(id.to_owned(), (order, name.to_owned()));
+                        continue;
+                    }
+                }
+            }
+            *unreadable = true;
+        }
+    }
+    let mut files = walk_jsonl(&root.join("sessions"));
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    let mut seen = std::collections::HashSet::new();
+    let mut chats: Vec<_> = files
+        .into_iter()
+        .filter_map(|path| {
+            let id = rollout_id(&path)?.to_owned();
+            if !seen.insert(id.clone()) {
+                return None;
+            }
+            let name = names.remove(&id).map(|(_, name)| name).unwrap_or_default();
+            Some(PreviewChat {
+                id,
+                name,
+                project: project_from_head(&path),
+                index_only: false,
+                archived: false,
+                profiles: vec![root.to_string_lossy().into_owned()],
+            })
+        })
+        .collect();
+    // IDEs may retain the name after the local rollout is evicted. The ID
+    // remains usable, but there is no reliable project path in this index.
+    let mut remaining: Vec<_> = names.into_iter().collect();
+    remaining.sort_unstable_by_key(|(_, (order, _))| std::cmp::Reverse(*order));
+    chats.extend(remaining.into_iter().map(|(id, (_, name))| PreviewChat {
+        id,
+        name,
+        project: None,
+        index_only: true,
+        archived: false,
+        profiles: vec![root.to_string_lossy().into_owned()],
+    }));
+    if let Some(db) = project_database(root) {
+        if let Ok(mut stmt) = db.prepare(PROJECT_QUERY) {
+            for chat in &mut chats {
+                if let Some((cwd, archived)) = stored_metadata(&mut stmt, &chat.id) {
+                    chat.project = chat.project.take().or(cwd);
+                    chat.archived = archived;
+                }
+            }
+        }
+    }
+    // Older clients may have an archive directory but no compatible database.
+    // Only match already indexed chats; never enumerate unlisted conversations.
+    if let Ok(files) = fs::read_dir(root.join("archived_sessions")) {
+        let mut indexed: std::collections::HashMap<_, _> = chats
+            .iter_mut()
+            .filter(|chat| chat.index_only)
+            .map(|chat| (chat.id.clone(), chat))
+            .collect();
+        for entry in files.flatten() {
+            let path = entry.path();
+            if !is_archive(&entry) {
+                continue;
+            }
+            if let Some(chat) = rollout_id(&path).and_then(|id| indexed.get_mut(id)) {
+                chat.archived = true;
+                chat.index_only = false;
+                if chat.project.is_none() {
+                    chat.project = project_from_head(&path);
+                }
+            }
+        }
+    }
+    chats
+}
+
+fn merge_profiles(mut copies: Vec<PreviewChat>) -> PreviewChat {
+    // Prefer a live name and path. An archive cannot supply a missing live path.
+    copies.sort_by_key(|chat| (chat.archived, chat.index_only));
+    let mut chat = copies.remove(0);
+    chat.project = unique_project(
+        chat.project.take().into_iter().chain(
+            copies
+                .iter_mut()
+                .filter(|other| other.archived == chat.archived)
+                .filter_map(|other| other.project.take()),
+        ),
+    );
+    for other in copies {
+        if chat.name.is_empty() {
+            chat.name = other.name;
+        }
+        chat.profiles.extend(other.profiles);
+    }
+    chat
+}
+
+#[tauri::command]
+pub async fn list_preview_chats(extra_homes: Vec<String>) -> Result<PreviewDiscovery, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut positions = std::collections::HashMap::<String, usize>::new();
+        let mut groups = Vec::<Vec<PreviewChat>>::new();
+        let mut result = PreviewDiscovery::default();
+        let roots = preview_roots(&extra_homes, &mut result);
+        result.profiles = roots
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        for chat in roots
+            .iter()
+            .flat_map(|root| preview_chats(root, &mut result.unreadable))
+        {
+            let pos = positions.entry(chat.id.clone()).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[*pos].push(chat);
+        }
+        let mut chats: Vec<_> = groups.into_iter().map(merge_profiles).collect();
+        chats.sort_by_key(|chat| (chat.archived, chat.index_only));
+        result.chats = chats;
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn copied_threads_never_inherit_an_archived_or_ambiguous_project() {
+        let copy = |archived, project: Option<&str>| PreviewChat {
+            id: "shared".into(),
+            name: if archived { "old" } else { "live" }.into(),
+            project: project.map(str::to_owned),
+            index_only: !archived,
+            archived,
+            profiles: vec![if archived { "backup" } else { "current" }.into()],
+        };
+        for reverse in [false, true] {
+            let mut rows = vec![copy(true, Some("/old")), copy(false, None)];
+            if reverse {
+                rows.reverse();
+            }
+            let merged = merge_profiles(rows);
+            assert!(merged.index_only && !merged.archived);
+            assert_eq!(merged.name, "live");
+            assert_eq!(merged.project, None);
+            assert_eq!(merged.profiles.len(), 2);
+        }
+        let live = || copy(false, Some("/live"));
+        let archived = copy(true, Some("/old"));
+        let merged = merge_profiles(vec![archived, live(), live()]);
+        assert_eq!(merged.project.as_deref(), Some("/live"));
+        let other = copy(false, Some("/other"));
+        assert!(merge_profiles(vec![live(), other, live()])
+            .project
+            .is_none());
+    }
+
+    #[test]
+    fn local_state_supplies_only_metadata_for_known_ids() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("state_5.sqlite");
+        assert!(project_database(&root).is_none());
+        assert!(!db_path.exists());
+        let active = uuid::Uuid::new_v4().to_string();
+        let archived = uuid::Uuid::new_v4().to_string();
+        let hidden = uuid::Uuid::new_v4().to_string();
+        fs::write(
+            root.join("session_index.jsonl"),
+            [&active, &archived]
+                .map(|id| json!({"id": id, "thread_name":"same"}).to_string())
+                .join("\n"),
+        )
+        .unwrap();
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT, archived INTEGER);")
+            .unwrap();
+        for id in [&active, &archived, &hidden] {
+            db.execute(
+                "INSERT INTO threads VALUES (?1, '/demo/project', ?2)",
+                rusqlite::params![id, id == &archived],
+            )
+            .unwrap();
+        }
+        let bytes = fs::read(&db_path).unwrap();
+        assert_eq!(
+            active_project(&root, &active).as_deref(),
+            Some("/demo/project")
+        );
+        assert_eq!(active_project(&root, &archived), None);
+        let stale = root.join("sessions/2026/01/01");
+        fs::create_dir_all(&stale).unwrap();
+        let file = stale.join(format!("rollout-stamp-{archived}.jsonl"));
+        let meta = json!({"type":"session_meta","payload":{"id":archived,"cwd":"old-project"}});
+        fs::write(&file, meta.to_string()).unwrap();
+        assert_eq!(active_project(&root, &archived), None);
+        fs::remove_file(file).unwrap();
+        let rows = preview_chats(&root, &mut false);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter()
+                .find(|c| c.id == active)
+                .unwrap()
+                .project
+                .as_deref(),
+            Some("/demo/project")
+        );
+        let archived_chat = rows.iter().find(|c| c.id == archived).unwrap();
+        assert!(archived_chat.archived);
+        assert_eq!(archived_chat.project.as_deref(), Some("/demo/project"));
+        assert!(!rows.iter().find(|c| c.id == active).unwrap().archived);
+        assert!(project_database(&root)
+            .unwrap()
+            .execute("DELETE FROM threads", [])
+            .is_err());
+        assert_eq!(fs::read(&db_path).unwrap(), bytes);
+        db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(preview_chats(&root, &mut false)
+            .iter()
+            .all(|c| c.project.is_none()));
+        drop(db);
+        fs::write(root.join("state_10.sqlite"), "broken").unwrap();
+        let dir = root.join("archived_sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let meta = json!({"type":"session_meta","payload":{"id":archived,"cwd":"old-project"}});
+        fs::write(
+            dir.join(format!("rollout-stamp-{archived}.jsonl")),
+            meta.to_string(),
+        )
+        .unwrap();
+        let fallback = preview_chats(&root, &mut false);
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback.iter().filter(|c| c.archived).count(), 1);
+        assert_eq!(
+            fallback
+                .iter()
+                .find(|c| c.archived)
+                .unwrap()
+                .project
+                .as_deref(),
+            Some("old-project")
+        );
+        assert!(project_database(&root).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sandbox_profiles_do_not_depend_on_client_names() {
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let flatpak = home.join(".var/app/demo.editor/.codex");
+        let snap = home.join("snap/another-client/common/.codex");
+        let other = home.join(".var/app/unrelated/.codex");
+        fs::create_dir_all(flatpak.join("sessions")).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join("session_index.jsonl"), "").unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let roots = linux_profile_dirs(&home);
+        assert!(roots.contains(&flatpak) && roots.contains(&snap) && !roots.contains(&other));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn index_only_chats_keep_distinct_ids_and_latest_names() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&root).unwrap();
+        let a = uuid::Uuid::new_v4().to_string();
+        let b = uuid::Uuid::new_v4().to_string();
+        let rows = [
+            json!({"id":a,"thread_name":"old"}),
+            json!({"id":b,"thread_name":"设置"}),
+            json!({"id":"invalid","thread_name":"ignored"}),
+            json!({"id":a,"thread_name":"设置"}),
+        ];
+        let lines = rows
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(root.join("session_index.jsonl"), lines).unwrap();
+        let mut unreadable = false;
+        let found = preview_chats(&root, &mut unreadable);
+        assert!(unreadable);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].id, a);
+        assert_eq!(found[1].id, b);
+        assert!(found
+            .iter()
+            .all(|c| c.index_only && c.name == "设置" && c.project.is_none()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discovers_separate_profiles_by_id_without_reading_message_content() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let id = uuid::Uuid::new_v4().to_string();
+        let dir = root.join("sessions/2025/03/04");
+        fs::create_dir_all(&dir).unwrap();
+        let metadata = json!({"type":"session_meta","payload":{"id":id,"cwd":"workspace"}});
+        fs::write(
+            dir.join(format!("rollout-stamp-{id}.jsonl")),
+            format!("{metadata}\nthis must not appear in the picker"),
+        )
+        .unwrap();
+        let old = json!({"id":id,"thread_name":"old name"});
+        let new = json!({"id":id,"thread_name":"new name"});
+        fs::write(
+            root.join("session_index.jsonl"),
+            format!("{old}\nmalformed\n{new}\n"),
+        )
+        .unwrap();
+        let mut unreadable = false;
+        let rows = preview_chats(&root, &mut unreadable);
+        assert!(unreadable);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].name, "new name");
+        assert_eq!(rows[0].project.as_deref(), Some("workspace"));
+        assert!(!serde_json::to_string(&rows)
+            .unwrap()
+            .contains("must not appear"));
+        fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -23,6 +23,20 @@ impl BackendLocale for EnglishLocale {
     fn tray_next_account(&self) -> &'static str {
         "Switch to next account"
     }
+    #[cfg(target_os = "linux")]
+    fn graphics(&self) -> super::GraphicsLabels {
+        super::GraphicsLabels {
+            menu: "Recover interface",
+            normal: "Default mode on next launch",
+            compat: "Compatibility mode on next launch",
+            saved: "Graphics preference saved. Wait for requests to finish, quit from the tray and reopen Codex Switcher.",
+            failed: "Could not save the graphics preference. Check disk space and write permissions.",
+            enabled: "The interface crashed repeatedly. Compatibility mode is set for the next launch. Wait for requests to finish, quit from the tray and reopen Codex Switcher.",
+            disabled: "The interface crashed repeatedly. Default rendering is set for the next launch. Wait for requests to finish, quit from the tray and reopen Codex Switcher.",
+            unchanged: "The interface crashed repeatedly. Graphics settings were left unchanged. Check your launch environment or choose a mode from the system tray.",
+        }
+    }
+
     fn tray_quit(&self) -> &'static str {
         "Quit"
     }

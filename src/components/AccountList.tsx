@@ -1471,7 +1471,7 @@ export function AccountList({
                                                         fontWeight: 600,
                                                         textTransform: 'none',
                                                     }}
-                                                    title={`被动监测到连续 ${streak} 次空响应（HTTP 200 但 0 输出）${at ? `，最近于 ${at}` : ''}；连续 2 次会自动关闭常规切号，收到正常回复后自动清除`}
+                                                    title={`被动监测到连续 ${streak} 次空响应（HTTP 200 但 0 输出）${at ? `，最近于 ${at}` : ''}；收到正常回复后自动清除警告`}
                                                 >{streak > 1 ? `🚫 疑似风控（空响应 ×${streak}）` : '🚫 疑似风控（空响应）'}</span>
                                             );
                                         })()}

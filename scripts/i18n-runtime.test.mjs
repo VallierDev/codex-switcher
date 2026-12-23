@@ -161,6 +161,50 @@ test('Russian UI captions cover filters, tray, import and compact durations', ()
   ]) assert.equal(translateRu(value), value);
 });
 
+test('image quota captions translate time units without changing API identifiers', () => {
+  const cases = [
+    ['24h 独立池', 'Отд. пул · 24 ч'],
+    ['5h 共用池', 'Общий пул · 5 ч'],
+    ['720m 窗口', '720 мин (окно)'],
+    [
+      '24h 独立生图池（1440m）：生图不消耗 5H/周文本额度。',
+      'Отдельный пул изображений на 24 часа (1440 мин): генерация изображений не расходует текстовые квоты за 5 часов и за неделю.',
+    ],
+    [
+      '5h 共用池（300m）：生图会同时消耗 5H 与周文本限额。',
+      'Общий пул на 5 часов (300 мин): генерация изображений одновременно расходует текстовые квоты за 5 часов и за неделю.',
+    ],
+  ];
+  for (const [input, expected] of cases) assert.equal(translateRu(input), expected);
+  for (const value of ['image_generation', '/images', '/responses', 'generated_5h', 'quota_24h', 'gpt-5h']) {
+    assert.equal(translateRu(value), value);
+  }
+});
+
+test('concurrency captions keep spacing across the text nodes rendered by React', () => {
+  for (const [translate, expected] of [
+    [translateRu, ['Ошибка чтения: timeout', 'Пик параллельности (5 мин)', 'Запросов в минуту (в среднем 0.3 с)']],
+    [translateEn, ['Failed to load: timeout', 'Peak concurrency (5 min)', 'Requests per minute (avg 0.3s)']],
+  ]) {
+    const join = parts => parts.map(value => translate(value)).join('');
+    assert.equal(join(['读取失败：', 'timeout']), expected[0]);
+    assert.equal(join(['峰值并发（', '5', ' 分钟）']), expected[1]);
+    assert.equal(join(['每分钟请求（平均 ', '0.3', 's）']), expected[2]);
+  }
+  assert.equal(translateRu('上游拒绝 / 报错'), 'Отказы / ошибки сервиса');
+});
+
+test('empty-response warnings express uncertainty and keep occurrence details', () => {
+  assert.equal(translateRu('🚫 疑似风控（空响应）'), '🚫 Возможно ограничение (пустой ответ)');
+  assert.equal(translateRu('🚫 疑似风控（空响应 ×2）'), '🚫 Возможно ограничение (пусто ×2)');
+  const warning = translateRu('被动监测到连续 2 次空响应（HTTP 200 但 0 输出），最近于 12:34；收到正常回复后自动清除警告');
+  assert.equal(warning.replace(/\s+/g, ' '), 'Обнаружено подряд 2 пустых ответов (HTTP 200, 0 токенов), последний раз в 12:34; предупреждение снимается после нормального ответа');
+  assert.equal(translateEn('；收到正常回复后自动清除警告'), '; the warning clears after a normal reply');
+  const accountListSource = fs.readFileSync('src/components/AccountList.tsx', 'utf8');
+  assert.ok(accountListSource.includes('；收到正常回复后自动清除警告'));
+  assert.ok(!accountListSource.includes('连续 2 次会自动关闭常规切号'));
+});
+
 test('Turn-State time codes have display-only captions with an unknown-code fallback', () => {
   const statsSource = fs.readFileSync('src/components/Stats.tsx', 'utf8');
   const ast = ts.createSourceFile('Stats.tsx', statsSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -232,4 +276,24 @@ test('runtime leaves opted-out user text and attributes unchanged', () => {
   const text = { data: '账号', parentElement: { closest: () => null } };
   translateTextNode(text, locale);
   assert.equal(text.data, 'Аккаунт');
+});
+
+test('image and graphics settings use the Chinese source locale for labels, hints and errors', () => {
+  const labels = new Set(['无法加载图像优化设置。']);
+  function visit(node) {
+    if ((ts.isJsxText(node) || ts.isStringLiteral(node)) && /\p{Script=Han}/u.test(node.text)) {
+      labels.add(node.text.trim());
+    }
+    ts.forEachChild(node, visit);
+  }
+  for (const file of ['src/components/ToolPreviews.tsx', 'src/components/GraphicsSettings.tsx']) {
+    visit(ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX));
+  }
+  assert.ok(labels.has('图形兼容模式'));
+  assert.ok(labels.has('图像优化'));
+  assert.ok(labels.has('搜索聊天名称或粘贴 ID'));
+  for (const label of labels) {
+    assert.doesNotMatch(translateRu(label), /\p{Script=Han}/u, label);
+    assert.doesNotMatch(translateEn(label), /\p{Script=Han}/u, label);
+  }
 });

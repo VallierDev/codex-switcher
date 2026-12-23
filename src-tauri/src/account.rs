@@ -959,6 +959,28 @@ fn ensure_private_dir_permissions(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Never truncate live settings or routes on ENOSPC. Sync the private copy
+// before replacing the old file, including errors deferred until sync_all.
+pub(crate) fn replace_config(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
+    let result = file.write_all(content.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = result.and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
 fn write_text_secure(path: &Path, content: &str) -> Result<(), String> {
     fs::write(path, content).map_err(|e| format!("写入文件失败: {}", e))?;
     ensure_private_file_permissions(path)?;
@@ -1511,7 +1533,7 @@ impl AccountStore {
         let content =
             serde_json::to_string_pretty(self).map_err(|e| format!("序列化失败: {}", e))?;
 
-        write_text_secure(&path, &content)?;
+        replace_config(&path, &content)?;
         self.publish_refresh_owner();
         crate::proxy_nodes::sync_account_bindings(&self.accounts);
 

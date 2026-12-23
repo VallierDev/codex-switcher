@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::sync::{Mutex, MutexGuard};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -108,18 +108,30 @@ impl SessionRoutesStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
         }
-        let tmp_path = path.with_extension("json.tmp");
         let content =
             serde_json::to_string_pretty(self).map_err(|e| format!("序列化失败: {}", e))?;
-        {
-            let mut f =
-                fs::File::create(&tmp_path).map_err(|e| format!("创建临时文件失败: {}", e))?;
-            f.write_all(content.as_bytes())
-                .map_err(|e| format!("写入临时文件失败: {}", e))?;
-            f.sync_all().ok();
-        }
-        fs::rename(&tmp_path, &path).map_err(|e| format!("重命名临时文件失败: {}", e))?;
-        Ok(())
+        crate::account::replace_config(&path, &content)
+    }
+
+    // Only hit counters change in place. Route edits are staged and published
+    // after a successful save, so a panic cannot leave a half-applied binding.
+    pub fn lock(routes: &Mutex<Self>) -> MutexGuard<'_, Self> {
+        routes.lock().unwrap_or_else(|poisoned| {
+            let guard = poisoned.into_inner();
+            routes.clear_poison();
+            guard
+        })
+    }
+
+    pub fn edit<T>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut next = self.clone();
+        let value = change(&mut next)?;
+        next.save()?;
+        *self = next;
+        Ok(value)
     }
 
     /// 返回所有 routes，按 created_at desc。
@@ -207,6 +219,29 @@ impl SessionRoutesStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_route_edit_keeps_binding_and_recovers_lock() {
+        let routes = Mutex::new(SessionRoutesStore::default());
+        let id = routes.lock().unwrap().add("chat".into(), "account".into(), None).id;
+        let panic = std::panic::catch_unwind(|| {
+            let _ = SessionRoutesStore::lock(&routes).edit::<()>(|next| {
+                next.delete(&id);
+                panic!("interrupted before save");
+            });
+        });
+        assert!(panic.is_err());
+        assert!(routes.is_poisoned());
+        let mut guard = SessionRoutesStore::lock(&routes);
+        assert_eq!(guard.find_enabled_by_session("chat").unwrap().account_id, "account");
+        assert!(!routes.is_poisoned());
+        let result = guard.edit::<()>(|next| {
+            next.toggle(&id, false);
+            Err("write failed".into())
+        });
+        assert!(result.is_err());
+        assert!(guard.find_enabled_by_session("chat").is_some());
+    }
 
     #[test]
     fn session_route_serde_roundtrip() {

@@ -45,6 +45,10 @@ pub fn init(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray-show-main" => show_main_window_from_cmd(app),
+            #[cfg(target_os = "linux")]
+            "graphics-default" => crate::graphics::select_from_tray(app, false),
+            #[cfg(target_os = "linux")]
+            "graphics-compatibility" => crate::graphics::select_from_tray(app, true),
             "tray-next-account" => {
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -94,7 +98,17 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     )?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = PredefinedMenuItem::quit(app, Some(crate::i18n::tray_quit()))?;
-    Menu::with_items(app, &[&show_main, &next_account, &separator, &quit])
+    let menu = Menu::with_items(app, &[&show_main, &next_account])?;
+    // WebKit 黑屏时仍能使用系统菜单。外部启动器已指定渲染方式时不覆盖。
+    #[cfg(target_os = "linux")]
+    if crate::graphics::can_select_renderer() {
+        let labels = crate::i18n::graphics();
+        let normal = MenuItem::with_id(app, "graphics-default", labels.normal, true, None::<&str>)?;
+        let compat = MenuItem::with_id(app, "graphics-compatibility", labels.compat, true, None::<&str>)?;
+        menu.append(&tauri::menu::Submenu::with_items(app, labels.menu, true, &[&normal, &compat])?)?;
+    }
+    menu.append_items(&[&separator, &quit])?;
+    Ok(menu)
 }
 
 pub fn update_tray_native_menu(app: &AppHandle) -> tauri::Result<()> {
