@@ -14,6 +14,8 @@ interface AddAccountModalProps {
     onClose: () => void;
     onAdd: (name: string, notes?: string) => Promise<void>;
     onSuccess?: () => void;  // 添加成功后的回调，用于刷新父组件列表
+    /** 重新授权已有账号：只显示 OpenAI 授权，预选该账号绑定的出口节点，令牌写回原账号 */
+    reauthAccount?: { id: string; name: string; proxy_node?: string | null } | null;
 }
 
 type TabType = 'official' | 'openai' | 'google' | 'bulk' | 'relay' | 'session';
@@ -72,7 +74,7 @@ function bytesToBase64(bytes: Uint8Array): string {
     return btoa(binary);
 }
 
-export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccountModalProps) {
+export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess, reauthAccount }: AddAccountModalProps) {
     const { startOAuthLogin, finalizeOAuthLogin } = useAccounts();
     const [activeTab, setActiveTab] = useState<TabType>('openai');
     const [name, setName] = useState('');
@@ -101,6 +103,9 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
     useEffect(() => { oauthImagePriorityRef.current = oauthImagePriority; }, [oauthImagePriority]);
     useEffect(() => { oauthTextRotationRef.current = oauthTextRotation; }, [oauthTextRotation]);
     useEffect(() => { oauthImageRotationRef.current = oauthImageRotation; }, [oauthImageRotation]);
+    const reauthAccountIdRef = useRef<string | null>(null);
+    reauthAccountIdRef.current = reauthAccount?.id ?? null;
+    const isReauth = !!reauthAccount;
 
     useEffect(() => {
         if (!isOpen) {
@@ -116,11 +121,22 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
             return () => { linkGeneration.current++; };
         }
         let alive = true;
+        if (reauthAccount) {
+            setActiveTab('openai');
+            setError(null);
+            setOauthStatus('');
+        }
         invoke<{ name: string; port: number; group: string }[]>('list_proxy_nodes')
-            .then(list => { if (alive) setProxyNodes(list || []); })
+            .then(list => {
+                if (!alive) return;
+                setProxyNodes(list || []);
+                // 重新授权：预选账号原来绑定的出口节点（节点表里还有它时）
+                const bound = reauthAccount?.proxy_node?.trim();
+                if (bound && (list || []).some(n => n.name === bound)) setOauthProxyNode(bound);
+            })
             .catch(() => {});
         return () => { alive = false; linkGeneration.current++; };
-    }, [isOpen]);
+    }, [isOpen, reauthAccount]);
     // 批量导入
     const [bulkBusy, setBulkBusy] = useState(false);
     const [bulkResult, setBulkResult] = useState<BulkImportResult | null>(null);
@@ -245,13 +261,19 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
             const code = event.payload;
             setOauthStatus('已获取授权码，正在交换令牌...');
             try {
-                await finalizeOAuthLogin(code, {
+                const reauthId = reauthAccountIdRef.current;
+                const saved = await finalizeOAuthLogin(code, {
                     proxyNode: oauthProxyNodeRef.current || null,
                     imagePriority: oauthImagePriorityRef.current,
                     textAutoSwitchEnabled: oauthTextRotationRef.current,
                     imageAutoSwitchEnabled: oauthImageRotationRef.current,
+                    reauthAccountId: reauthId,
                 });
-                setOauthStatus('授权成功！账号已添加。');
+                setOauthStatus(!reauthId
+                    ? '授权成功！账号已添加。'
+                    : saved?.id === reauthId
+                        ? '重新授权成功！已更新原账号的登录状态。'
+                        : '授权成功，但登录的是同邮箱下另一个工作区，已写入对应的账号。');
                 setLoading(false);
                 // 延迟关闭模态框，让用户看到成功提示
                 setTimeout(() => {
@@ -539,12 +561,12 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
             >
                 <div className="modal-header">
                     <div className="header-top">
-                        <h2>添加账号</h2>
+                        <h2>{isReauth ? `重新授权 ${reauthAccount!.name}` : '添加账号'}</h2>
                         <button className="close-btn" onClick={handleClose}>
                             ×
                         </button>
                     </div>
-                    <div className="modal-tabs">
+                    {!isReauth && <div className="modal-tabs">
                         <button
                             className={`tab-item ${activeTab === 'openai' ? 'active' : ''}`}
                             onClick={() => !loading && setActiveTab('openai')}
@@ -576,7 +598,7 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
                             Session 导入
                         </button>
                         {/* "中转站" tab moved to dedicated AddRelayModal — see App.tsx 顶部 "+ 添加中转" 按钮 */}
-                    </div>
+                    </div>}
                 </div>
 
                 <div className="modal-body">
@@ -978,7 +1000,9 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
                             <div className="oauth-icon">🛡️</div>
                             <h3 style={{ marginBottom: '8px', color: 'var(--text-primary)' }}>官方 OAuth 授权</h3>
                             <p className="oauth-desc">
-                                直接通过 OpenAI 官方渠道登录。支持令牌自动续期，多账号切换更稳定，无需再手动更新 `auth.json`。
+                                {isReauth
+                                    ? `该账号登录已失效。用下面的节点打开独立 Chrome，登录 ${reauthAccount!.name} 后令牌会写回原账号，节点、备注、生图与切号设置保持不变。`
+                                    : '直接通过 OpenAI 官方渠道登录。支持令牌自动续期，多账号切换更稳定，无需再手动更新 `auth.json`。'}
                             </p>
 
                             <div
@@ -995,7 +1019,7 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
                                     textAlign: 'left',
                                 }}
                             >
-                                <div className="form-group" style={{ marginBottom: 0 }}>
+                                <div className="form-group" style={{ marginBottom: 0, gridColumn: isReauth ? '1 / -1' : undefined }}>
                                     <label htmlFor="oauth-proxy-node" style={{ fontSize: 12, marginBottom: 4 }}>
                                         出口节点（换码即走此节点）
                                     </label>
@@ -1031,7 +1055,16 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
                                             </optgroup>
                                         )}
                                     </select>
+                                    {isReauth && proxyNodes.length > 0 && (() => {
+                                        const bound = reauthAccount!.proxy_node?.trim();
+                                        if (!bound) return <div style={{ fontSize: 11.5, marginTop: 4, color: 'var(--text-tertiary)' }}>该账号原来没有绑定节点，选好的节点会绑定给它。</div>;
+                                        if (!proxyNodes.some(n => n.name === bound)) return <div style={{ fontSize: 11.5, marginTop: 4, color: 'var(--warning, #f59e0b)' }}>原节点 {bound} 不在本机节点表，请另选一个。</div>;
+                                        return oauthProxyNode && oauthProxyNode !== bound
+                                            ? <div style={{ fontSize: 11.5, marginTop: 4, color: 'var(--warning, #f59e0b)' }}>已改成 {oauthProxyNode}，授权后账号会改绑到这个节点（原 {bound}）。</div>
+                                            : <div style={{ fontSize: 11.5, marginTop: 4, color: 'var(--text-tertiary)' }}>已选好该账号原来的节点。</div>;
+                                    })()}
                                 </div>
+                                {!isReauth && <>
                                 <div className="form-group" style={{ marginBottom: 0 }}>
                                     <label htmlFor="oauth-image-priority" style={{ fontSize: 12, marginBottom: 4 }}>
                                         生图优先级
@@ -1080,6 +1113,7 @@ export function AddAccountModal({ isOpen, onClose, onAdd, onSuccess }: AddAccoun
                                         生图切号
                                     </label>
                                 </div>
+                                </>}
                             </div>
 
                             <button

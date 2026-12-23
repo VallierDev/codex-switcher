@@ -1614,6 +1614,67 @@ impl AccountStore {
         Ok(())
     }
 
+    /// 重新授权：把新拿到的 OAuth 令牌写回已有账号，保留 id、节点、备注、切号与生图设置。
+    ///
+    /// 邮箱必须与 `target_id` 一致，否则拒绝保存（防止在隔离 Chrome 里登错号覆盖别人）。
+    /// 同邮箱优先写回目标账号；目标与新令牌不是同一工作区时，写回同邮箱下身份一致的账号。
+    /// 返回 `Ok(None)` 表示同邮箱下没有这个工作区的账号，由调用方按新账号添加。
+    pub fn reauthorize_oauth_account(
+        &mut self,
+        target_id: &str,
+        email: &str,
+        auth_json: &Value,
+    ) -> Result<Option<String>, String> {
+        let target = self
+            .accounts
+            .get(target_id)
+            .ok_or_else(|| "要重新授权的账号已不存在，请刷新列表后重试".to_string())?;
+        let email_key = email.trim().to_ascii_lowercase();
+        if target.name.trim().to_ascii_lowercase() != email_key {
+            return Err(format!(
+                "刚才登录的是 {}，不是要重新授权的 {}，未保存。请在授权窗口里登录正确的账号。",
+                email.trim(),
+                target.name.trim()
+            ));
+        }
+        let target_identity_unknown = Self::extract_openai_user_id(&target.auth_json).is_none()
+            && Self::extract_account_id(&target.auth_json).is_none();
+        let chosen = if target_identity_unknown
+            || Self::auth_identity_matches(&target.auth_json, auth_json)
+        {
+            Some(target_id.to_string())
+        } else {
+            self.accounts
+                .values()
+                .find(|a| {
+                    a.is_chatgpt_oauth()
+                        && a.name.trim().to_ascii_lowercase() == email_key
+                        && Self::auth_identity_matches(&a.auth_json, auth_json)
+                })
+                .map(|a| a.id.clone())
+        };
+        let Some(id) = chosen else {
+            return Ok(None);
+        };
+        let account = self
+            .accounts
+            .get_mut(&id)
+            .ok_or_else(|| "要重新授权的账号已不存在".to_string())?;
+        match (account.auth_json.as_object_mut(), auth_json.as_object()) {
+            (Some(existing), Some(fresh)) => {
+                for (key, value) in fresh {
+                    existing.insert(key.clone(), value.clone());
+                }
+            }
+            _ => account.auth_json = auth_json.clone(),
+        }
+        account.refresh_token = Self::extract_refresh_token(auth_json);
+        account.is_logged_out = false;
+        account.is_token_invalid = false;
+        account.keepalive.last_error = None;
+        Ok(Some(id))
+    }
+
     /// 添加新账号
     pub fn add_account(
         &mut self,
@@ -2972,6 +3033,51 @@ mod tests {
                 "access_token": fake_jwt_at,
             }
         })
+    }
+
+    #[test]
+    fn reauthorize_writes_tokens_back_and_keeps_settings() {
+        let mut store = AccountStore::default();
+        let a = store.add_account(
+            "user@example.com".to_string(),
+            oauth_auth("user@example.com", "acct-1", "rt-old"),
+            Some("备注".to_string()),
+        );
+        {
+            let acc = store.accounts.get_mut(&a.id).unwrap();
+            acc.is_logged_out = true;
+            acc.is_token_invalid = true;
+            acc.image_priority = 10;
+            acc.proxy_node = Some("Self-TYO-Reality-Mux".to_string());
+        }
+        let fresh = oauth_auth("user@example.com", "acct-1", "rt-new");
+        let hit = store
+            .reauthorize_oauth_account(&a.id, "USER@example.com", &fresh)
+            .unwrap();
+        assert_eq!(hit.as_deref(), Some(a.id.as_str()));
+        assert_eq!(store.accounts.len(), 1);
+        let acc = &store.accounts[&a.id];
+        assert!(!acc.is_logged_out && !acc.is_token_invalid);
+        assert_eq!(acc.refresh_token.as_deref(), Some("rt-new"));
+        assert_eq!(acc.image_priority, 10);
+        assert_eq!(acc.notes.as_deref(), Some("备注"));
+        assert_eq!(acc.proxy_node.as_deref(), Some("Self-TYO-Reality-Mux"));
+
+        // 登错邮箱：拒绝，不改动原账号
+        let other = oauth_auth("other@example.com", "acct-9", "rt-x");
+        assert!(store
+            .reauthorize_oauth_account(&a.id, "other@example.com", &other)
+            .is_err());
+        assert_eq!(store.accounts[&a.id].refresh_token.as_deref(), Some("rt-new"));
+
+        // 同邮箱另一个工作区且本地没有：交给调用方新增
+        let ws2 = oauth_auth("user@example.com", "acct-2", "rt-ws2");
+        assert_eq!(
+            store
+                .reauthorize_oauth_account(&a.id, "user@example.com", &ws2)
+                .unwrap(),
+            None
+        );
     }
 
     fn make_oauth_store() -> (AccountStore, String, String) {

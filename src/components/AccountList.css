@@ -564,6 +564,19 @@
     cursor: help;
 }
 
+.badge.reauth {
+    background: rgba(59, 130, 246, 0.18);
+    color: #60a5fa;
+    border: 1px solid rgba(96, 165, 250, 0.45);
+    cursor: pointer;
+    font-family: inherit;
+    line-height: inherit;
+}
+
+.badge.reauth:hover {
+    background: rgba(59, 130, 246, 0.3);
+}
+
 .badge.account-expiry.soon {
     background: rgba(245, 158, 11, 0.18);
     color: #fbbf24;

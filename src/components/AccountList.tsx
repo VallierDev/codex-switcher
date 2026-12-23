@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { Zap, RefreshCw, ArrowLeftRight, Trash2, Clock, UploadCloud, Plus, Gauge, UserPlus, LockKeyhole, ScanSearch } from 'lucide-react';
 import { Account, AppSettings, LunaReserveWindow, RelayUsageCache, SparkWindows, effectiveKind } from '../hooks/useAccounts';
 import { invoke } from '@tauri-apps/api/core';
@@ -333,6 +333,8 @@ interface AccountListProps {
     onUpdateSettings: (settings: AppSettings) => void | Promise<void>;
     onRefreshComplete?: () => void | Promise<void>;
     onAddAccount?: () => void;
+    /** 登录失效的 ChatGPT 号：打开授权窗口并预选它绑定的节点，令牌写回原账号 */
+    onReauthAccount?: (account: Account) => void;
     onAddRelay?: () => void;
     onRefreshUsage?: () => void;
     usageLoading?: boolean;
@@ -359,6 +361,7 @@ export function AccountList({
     settings,
     onSwitch,
     onAddAccount,
+    onReauthAccount,
     onAddRelay,
     onRefreshUsage,
     usageLoading,
@@ -815,6 +818,38 @@ export function AccountList({
         return () => clearInterval(t);
     }, [accounts]);
 
+    // 刷新额度、切换、保活等操作会让列表重渲染，期间页面高度短暂变化时浏览器会把滚动位置夹回顶部。
+    // 只记住用户亲手滚到的位置（滚轮 / 触控 / 键盘 / 拖滚动条），渲染后若被意外改动就滚回去。
+    const userScrollUntilRef = useRef(0);
+    const savedScrollYRef = useRef(0);
+    useEffect(() => {
+        const markUser = () => { userScrollUntilRef.current = Date.now() + 1000; };
+        const onPointerDown = (e: PointerEvent) => { if (e.target === document.documentElement) markUser(); };
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) markUser();
+        };
+        const onScroll = () => {
+            if (Date.now() < userScrollUntilRef.current) {
+                savedScrollYRef.current = window.scrollY;
+            } else if (savedScrollYRef.current > 0 && Math.abs(window.scrollY - savedScrollYRef.current) > 2) {
+                const y = savedScrollYRef.current;
+                requestAnimationFrame(() => { if (Date.now() >= userScrollUntilRef.current) window.scrollTo(0, y); });
+            }
+        };
+        window.addEventListener('wheel', markUser, { passive: true });
+        window.addEventListener('touchmove', markUser, { passive: true });
+        window.addEventListener('pointerdown', onPointerDown, { passive: true });
+        window.addEventListener('keydown', onKeyDown);
+        window.addEventListener('scroll', onScroll, { passive: true });
+        return () => {
+            window.removeEventListener('wheel', markUser);
+            window.removeEventListener('touchmove', markUser);
+            window.removeEventListener('pointerdown', onPointerDown);
+            window.removeEventListener('keydown', onKeyDown);
+            window.removeEventListener('scroll', onScroll);
+        };
+    }, []);
+
     // 搜索与过滤逻辑
     const filteredAccounts = useMemo(() => {
         let result = searchQuery
@@ -842,6 +877,14 @@ export function AccountList({
         }
         return result;
     }, [accounts, searchQuery, filter, usageMap]);
+    // 切换筛选 / 搜索时本来就该回到顶部，先清掉记住的位置（须在下面的恢复之前执行）。
+    useLayoutEffect(() => { savedScrollYRef.current = 0; }, [searchQuery, filter]);
+    useLayoutEffect(() => {
+        const y = savedScrollYRef.current;
+        if (y > 0 && Date.now() >= userScrollUntilRef.current && Math.abs(window.scrollY - y) > 2) {
+            window.scrollTo(0, y);
+        }
+    });
 
     const filterCounts = useMemo(() => {
         const counts = { all: accounts.length, sub: 0, google: 0, pro: 0, plus: 0, team: 0, free: 0, relay: 0, coding_plan: 0, third_party: 0 };
@@ -1404,6 +1447,14 @@ export function AccountList({
                                             >📱 手机锚</span>
                                         )}
                                         {isBanned ? <span className="badge banned" title="该账号已被 OpenAI 封禁">封号</span> : isLoggedOut ? <span className="badge logged-out" title="登录已失效，可能是 refresh_token 过期、被撤销或会话在其他设备结束">需重新登录</span> : isInvalid && <span className="badge expired" title="该账号 Token 已过期或失效">过期</span>}
+                                        {!isBanned && (isLoggedOut || isInvalid) && kind === 'chatgpt_oauth' && onReauthAccount && (
+                                            <button
+                                                type="button"
+                                                className="badge reauth"
+                                                onClick={e => { e.stopPropagation(); onReauthAccount(acc); }}
+                                                title={`打开授权窗口重新登录这个号${acc.proxy_node ? `，已预选它的节点 ${acc.proxy_node}` : ''}；令牌写回原账号，设置不变`}
+                                            >🔑 重新授权</button>
+                                        )}
                                         {kind === 'chatgpt_oauth' && (acc.empty_response_streak ?? 0) >= 1 && (() => {
                                             const streak = acc.empty_response_streak ?? 0;
                                             const at = acc.last_empty_response_at

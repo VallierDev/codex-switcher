@@ -1081,7 +1081,10 @@ async fn resolve_token_with_affinity(
                 .unwrap_or(false)
         });
         match bid {
-            Some(id) if Some(&id) != cur.as_ref() => {
+            // 绑定的就是当前号也必须沿用：以前这里落空后会走席位分摊重新选号，
+            // 多个号可分摊时同一会话每轮都可能换号，提示词缓存全丢。
+            Some(id) if Some(&id) == cur.as_ref() => Some(id),
+            Some(id) => {
                 let bound_is_relay = store
                     .accounts
                     .get(&id)

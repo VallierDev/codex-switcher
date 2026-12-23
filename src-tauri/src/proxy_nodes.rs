@@ -62,11 +62,17 @@ pub fn is_disallowed_proxy_node(name: &str) -> bool {
         .any(|candidate| candidate.eq_ignore_ascii_case(trimmed))
 }
 
+/// 自建节点（`Self-` 前缀，如新加的 Self-TYO-Reality-Mux）一律归入顶部的自建组，
+/// 不必每加一台就改名单；名单只兜底历史上不带前缀的命名。
 pub fn is_annual_250_node(name: &str) -> bool {
-    !is_disallowed_proxy_node(name)
-        && ANNUAL_250_NODE_NAMES
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(name.trim()))
+    let trimmed = name.trim();
+    !is_disallowed_proxy_node(trimmed)
+        && (trimmed
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("self-"))
+            || ANNUAL_250_NODE_NAMES
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(trimmed)))
 }
 
 fn candidate_nodes_paths() -> Vec<PathBuf> {
@@ -702,6 +708,8 @@ mod tests {
         assert!(is_annual_250_node("Self-167-TUIC"));
         assert!(is_annual_250_node("Self-199-CF"));
         assert!(is_annual_250_node("Self-161-claude"));
+        assert!(is_annual_250_node("Self-TYO-Reality-Mux"));
+        assert!(is_annual_250_node("Self-NL56-Reality-Mux"));
         assert!(!is_annual_250_node("Self-199-osaka"));
         assert!(is_disallowed_proxy_node("Self-199-osaka"));
         assert!(!is_disallowed_proxy_node("Self-161-claude"));

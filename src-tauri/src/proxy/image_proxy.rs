@@ -319,6 +319,12 @@ impl ImageLimits {
         }
     }
 
+    /// The account's own /images allowance is used up (an upstream limit with a future reset).
+    /// Proxy-side failure cooldowns do not count: those are not an exhausted pool.
+    fn pool_exhausted(&self, id: &str, now: i64) -> bool {
+        self.accounts.get(id).is_some_and(|q| q.resets_at > now)
+    }
+
     fn record_proxy_cooldown(&mut self, id: &str, now: i64, secs: i64) {
         let until = now + secs.max(30);
         let entry = self.proxy_cooldowns.entry(id.to_string()).or_insert(until);
@@ -1149,6 +1155,8 @@ pub(super) async fn handle(
     let mut concurrency_wait_ms: u64 = 0;
     const MAX_CONCURRENCY_WAIT_MS: u64 = 60_000;
     let mut reconciled = false;
+    let mut org_tpm_retries: u32 = 0;
+    const MAX_ORG_TPM_RETRIES: u32 = 8;
     // Parallel text-quota lane: share load with /images instead of waiting for every pool to
     // run out. Hard-routed requests keep their account. A failure falls through to /images.
     if hard.is_none() {
@@ -1350,6 +1358,23 @@ pub(super) async fn handle(
             }
         };
         let lower = String::from_utf8_lossy(&raw).to_lowercase();
+        if let Some(retry_ms) = org_tpm_retry_ms(&lower) {
+            attempt.finish("capacity", Some(429), 0, None, None);
+            if org_tpm_retries < MAX_ORG_TPM_RETRIES {
+                org_tpm_retries += 1;
+                tried.remove(&id);
+                drop(_in_flight_guard);
+                tokio::time::sleep(org_tpm_backoff(retry_ms)).await;
+                continue;
+            }
+            eprintln!("[ImageQuota] account={} 上游全局 TPM 拥堵，已重试 {} 次仍满，退回客户端", id, org_tpm_retries);
+            return Response::builder()
+                .status(429)
+                .header("content-type", "application/json")
+                .header("retry-after", "2")
+                .body(full_body(raw))
+                .unwrap();
+        }
         // Capacity is global, not an exhausted image allowance. Do not sweep the pool.
         let capacity = matches_global_capacity(&lower) || lower.contains("slow_down");
         let info = parse_429_info(&raw, Some(&response_headers));
@@ -1394,10 +1419,11 @@ pub(super) async fn handle(
                 eprintln!("[ImageQuota] 保存失败: {error}");
             }
             println!(
-                "[ImageQuota] account={} path={} resets_at={:?}; text quota/current unchanged",
+                "[ImageQuota] account={} path={} resets_at={:?}; text quota/current unchanged; upstream={}",
                 id,
                 path,
-                limits.accounts.get(&id).map(|q| q.resets_at)
+                limits.accounts.get(&id).map(|q| q.resets_at),
+                String::from_utf8_lossy(&raw[..raw.len().min(300)])
             );
         }
         // Strict routes never rotate, but their known image limit still survives restart.
@@ -1412,6 +1438,29 @@ pub(super) async fn handle(
             return builder.body(full_body(raw)).unwrap();
         }
     }
+}
+
+/// OpenAI 侧 Codex 生图后端整体的每分钟 token 上限（各号报同一个 organization，
+/// "Rate limit reached for gpt-image-2-codex ... tokens per min (TPM) ... try again in 311ms"）。
+/// 这是上游全局拥堵，不是本号限额：不封号、不冷却，等提示的几百毫秒后重试即可。
+/// 返回建议等待的毫秒数（解析不到时给 500）。
+fn org_tpm_retry_ms(lower: &str) -> Option<u64> {
+    if !(lower.contains("rate limit reached") && lower.contains("tokens per min")) {
+        return None;
+    }
+    let parsed = lower.split("try again in ").nth(1).and_then(|rest| {
+        let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        let value: f64 = num.parse().ok()?;
+        let unit = &rest[num.len()..];
+        Some(if unit.starts_with("ms") { value } else if unit.starts_with('s') { value * 1000.0 } else { value })
+    });
+    Some(parsed.map_or(500, |ms| ms.ceil().max(0.0) as u64))
+}
+
+/// 全局 TPM 拥堵时的等待：至少 200ms、至多 2s，加一点抖动，避免同一刻一起重试。
+fn org_tpm_backoff(retry_ms: u64) -> std::time::Duration {
+    let jitter = (uuid::Uuid::new_v4().as_u128() % 300) as u64;
+    std::time::Duration::from_millis(retry_ms.clamp(200, 2000) + jitter)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1610,6 +1659,10 @@ fn parse_image_request(headers: &hyper::HeaderMap, body: &Bytes) -> Option<Parse
     })
 }
 
+/// 文本额度兜底出图时驱动 image_generation 工具的文本模型。
+/// 12-22 改用 gpt-6.3-astra：官方提示其用量是 gpt-6.2-astra 的 3 倍，实测看每 1% 周额度能多出多少张。
+const RESPONSES_FALLBACK_MODEL: &str = "gpt-6.3-astra";
+
 fn build_responses_image_payload(req: &ParsedImageRequest) -> serde_json::Value {
     let mut content = vec![serde_json::json!({
         "type": "input_text",
@@ -1644,7 +1697,7 @@ fn build_responses_image_payload(req: &ParsedImageRequest) -> serde_json::Value 
         }
     }
     serde_json::json!({
-        "model": "gpt-6.2-sol",
+        "model": RESPONSES_FALLBACK_MODEL,
         "instructions": "You are an image generation assistant. Always call the image_generation tool to fulfill the user's image request faithfully. Never reply with text only.",
         "input": [{
             "role": "user",
@@ -1719,13 +1772,15 @@ fn extract_responses_image_b64(sse_bytes: &[u8]) -> Result<Vec<String>, String> 
                 }
             }
             "error" | "response.failed" => {
-                let msg = obj
-                    .get("error")
-                    .or_else(|| obj.get("response").and_then(|r| r.get("error")))
-                    .and_then(|e| e.get("code").or_else(|| e.get("message")))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("responses_failed");
-                last_error = Some(msg.to_string());
+                // 保留上游整段 error（code、message、resets_*），日志里才看得出是哪种限额、多久恢复；
+                // 调用方按其中的 rate_limit / resets 字段判断与冷却。
+                last_error = Some(
+                    obj.get("error")
+                        .or_else(|| obj.get("response").and_then(|r| r.get("error")))
+                        .filter(|e| !e.is_null())
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "responses_failed".into()),
+                );
             }
             _ => {}
         }
@@ -1892,7 +1947,7 @@ async fn try_responses_fallback(
     request_id: &str,
     parallel: bool,
 ) -> Option<Response<ProxyBody>> {
-    let candidates = match state.store.lock() {
+    let mut candidates = match state.store.lock() {
         Ok(store) => {
             if !store.settings.image_responses_fallback_enabled {
                 return None;
@@ -1901,6 +1956,14 @@ async fn try_responses_fallback(
         }
         Err(_) => return None,
     };
+    if parallel {
+        // Per account: its own image pool first, its text quota only once that pool is used up.
+        let now = Utc::now().timestamp();
+        match state.image_limits.lock() {
+            Ok(limits) => candidates.retain(|(id, _)| limits.pool_exhausted(id, now)),
+            Err(_) => return None,
+        }
+    }
     if candidates.is_empty() || !text_fallback_usable(&candidates, Utc::now().timestamp()) {
         return None;
     }
@@ -2006,6 +2069,11 @@ async fn try_responses_fallback(
             let resp_headers_seen = response.headers().clone();
             let raw = response.bytes().await.unwrap_or_default();
             if status.as_u16() == 429 {
+                if let Some(retry_ms) = org_tpm_retry_ms(&String::from_utf8_lossy(&raw).to_lowercase()) {
+                    attempt.finish("capacity", Some(429), 0, None, None);
+                    tokio::time::sleep(org_tpm_backoff(retry_ms)).await;
+                    continue;
+                }
                 let now = Utc::now().timestamp();
                 let secs = text_fallback_cooldown_secs(&resp_headers_seen, &raw, now);
                 text_fallback_cool(&id, secs, now);
@@ -2062,10 +2130,22 @@ async fn try_responses_fallback(
             }
             Err(err) => {
                 let lower = err.to_ascii_lowercase();
+                if let Some(retry_ms) = org_tpm_retry_ms(&lower) {
+                    // 上游全局拥堵：不冷却这个号，稍等后换下一个候选再试。
+                    attempt.finish("capacity", Some(429), 0, None, None);
+                    tokio::time::sleep(org_tpm_backoff(retry_ms)).await;
+                    continue;
+                }
                 if lower.contains("rate_limit") || lower.contains("usage_limit") {
                     let now = Utc::now().timestamp();
-                    text_fallback_cool(&id, TEXT_FALLBACK_DEFAULT_COOLDOWN_SECS, now);
-                    attempt.finish("rate_limited", Some(429), 0, Some(now + TEXT_FALLBACK_DEFAULT_COOLDOWN_SECS), None);
+                    let secs = text_fallback_cooldown_secs(
+                        &reqwest::header::HeaderMap::new(),
+                        err.as_bytes(),
+                        now,
+                    );
+                    text_fallback_cool(&id, secs, now);
+                    attempt.finish("rate_limited", Some(429), 0, Some(now + secs), None);
+                    eprintln!("[ImageQuota] /responses 兜底 account={} 流内限额，冷却 {}s", id, secs);
                 } else {
                     attempt.finish("http_error", Some(502), 0, None, None);
                 }
@@ -2081,6 +2161,15 @@ async fn try_responses_fallback(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn org_tpm_limit_is_transient_not_an_account_limit() {
+        let msg = "rate limit reached for gpt-image-2-codex (for limit gpt-image) in organization org-x on tokens per min (tpm): limit 300000000, used 300000000, requested 1774. please try again in 311ms. visit";
+        assert_eq!(org_tpm_retry_ms(msg), Some(311));
+        assert_eq!(org_tpm_retry_ms(&msg.replace("311ms", "1.5s")), Some(1500));
+        assert_eq!(org_tpm_retry_ms("usage_limit_reached"), None);
+        assert!(org_tpm_backoff(3) >= std::time::Duration::from_millis(200));
+    }
+
     use super::*;
 
     #[test]
@@ -2114,6 +2203,20 @@ mod tests {
         assert!(!text_fallback_usable(&cands, now));
         assert!(matches!(pick_text_fallback_slot(&cands, &none, now), SlotPick::None));
         assert!(text_fallback_usable(&cands, now + 61));
+    }
+
+    #[test]
+    fn pool_exhausted_counts_only_upstream_limits_until_reset() {
+        let now = Utc::now().timestamp();
+        let mut limits = ImageLimits::default();
+        let body = serde_json::json!({"error":{"type":"usage_limit_reached","resets_at":now+3600,"limit_window_minutes":1440}});
+        let headers = reqwest::header::HeaderMap::new();
+        limits.record("a", body.to_string().as_bytes(), &headers, now);
+        limits.record_proxy_cooldown("b", now, 120);
+        assert!(limits.pool_exhausted("a", now));
+        assert!(!limits.pool_exhausted("a", now + 3601));
+        assert!(!limits.pool_exhausted("b", now));
+        assert!(!limits.pool_exhausted("c", now));
     }
 
     #[test]

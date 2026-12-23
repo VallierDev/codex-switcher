@@ -63,6 +63,7 @@ function App() {
     localStorage.setItem('currentPage', currentPage);
   }, [currentPage]);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [reauthAccount, setReauthAccount] = useState<{ id: string; name: string; proxy_node?: string | null } | null>(null);
   const [showRelayModal, setShowRelayModal] = useState(false);
   const [schedulerError, setSchedulerError] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState<string | null>(null);
@@ -442,7 +443,11 @@ function App() {
             onUpdateAccount={updateAccount}
             onUpdateSettings={updateSettings}
             onRefreshComplete={refresh}
-            onAddAccount={() => setShowAddModal(true)}
+            onAddAccount={() => { setReauthAccount(null); setShowAddModal(true); }}
+            onReauthAccount={acc => {
+              setReauthAccount({ id: acc.id, name: acc.name, proxy_node: acc.proxy_node ?? null });
+              setShowAddModal(true);
+            }}
             onAddRelay={() => setShowRelayModal(true)}
             onRefreshUsage={refreshUsage}
             usageLoading={usageLoading}
@@ -466,9 +471,10 @@ function App() {
 
       <AddAccountModal
         isOpen={showAddModal}
-        onClose={() => setShowAddModal(false)}
+        onClose={() => { setShowAddModal(false); setReauthAccount(null); }}
         onAdd={importCurrent}
         onSuccess={refresh}
+        reauthAccount={reauthAccount}
       />
 
       <AddRelayModal

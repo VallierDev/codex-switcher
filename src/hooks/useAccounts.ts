@@ -354,16 +354,20 @@ export function useAccounts() {
             imagePriority?: number;
             textAutoSwitchEnabled?: boolean;
             imageAutoSwitchEnabled?: boolean;
+            /** 重新授权已有账号：令牌写回该账号，保留其生图 / 切号等设置 */
+            reauthAccountId?: string | null;
         }
     ) => {
         try {
             setError(null);
+            const reauth = !!options?.reauthAccountId;
             const account = await invoke<Account>('finalize_oauth_login', {
                 code,
                 proxyNode: options?.proxyNode || null,
-                imagePriority: options?.imagePriority ?? 0,
-                textAutoSwitchEnabled: options?.textAutoSwitchEnabled ?? false,
-                imageAutoSwitchEnabled: options?.imageAutoSwitchEnabled ?? false,
+                imagePriority: reauth ? null : options?.imagePriority ?? 0,
+                textAutoSwitchEnabled: reauth ? null : options?.textAutoSwitchEnabled ?? false,
+                imageAutoSwitchEnabled: reauth ? null : options?.imageAutoSwitchEnabled ?? false,
+                reauthAccountId: options?.reauthAccountId || null,
             });
             await loadData();
             return account;

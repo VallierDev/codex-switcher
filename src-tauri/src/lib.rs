@@ -1468,6 +1468,7 @@ async fn save_token_as_account(
     image_priority: Option<i32>,
     text_auto_switch_enabled: Option<bool>,
     image_auto_switch_enabled: Option<bool>,
+    reauth_account_id: Option<String>,
 ) -> Result<Account, String> {
     if token_res.refresh_token.is_none() {
         return Err("OAuth 未返回 refresh_token，无法自动续期".to_string());
@@ -1484,7 +1485,7 @@ async fn save_token_as_account(
         .filter(|s| !s.is_empty());
     let clamped_priority = image_priority.map(|p| p.clamp(-100, 100));
 
-    let (account, is_client_mode) = {
+    let (account, is_client_mode, is_reauth) = {
         let mut store = state.store.lock().map_err(|e| e.to_string())?;
 
         let expires_at = token_res
@@ -1502,33 +1503,67 @@ async fn save_token_as_account(
             "last_refresh": chrono::Utc::now().to_rfc3339()
         });
 
-        let mut account = store.add_account(user_info.email, auth_json, notes);
+        let reauth_hit = match reauth_account_id.as_deref() {
+            Some(target) => store.reauthorize_oauth_account(target, &user_info.email, &auth_json)?,
+            None => None,
+        };
+        if let Some(id) = reauth_hit {
+            if let Some(ref node) = normalized_node {
+                let _ = store.set_proxy_node_for_account(&id, Some(node.clone()));
+            }
+            store.save()?;
+            let account = store
+                .accounts
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| "重新授权后找不到账号".to_string())?;
+            let should_push = account::pushes_to_server(&store.settings.remote_mode);
+            (account, should_push, true)
+        } else {
+            let mut account = store.add_account(user_info.email, auth_json, notes);
 
-        account.refresh_token = token_res.refresh_token.clone();
-        if let Some(acc) = store.accounts.get_mut(&account.id) {
-            acc.refresh_token = token_res.refresh_token;
-            if let Some(prio) = clamped_priority {
-                acc.image_priority = prio;
-                account.image_priority = prio;
+            account.refresh_token = token_res.refresh_token.clone();
+            if let Some(acc) = store.accounts.get_mut(&account.id) {
+                acc.refresh_token = token_res.refresh_token;
+                if let Some(prio) = clamped_priority {
+                    acc.image_priority = prio;
+                    account.image_priority = prio;
+                }
+                if let Some(enabled) = text_auto_switch_enabled {
+                    acc.text_auto_switch_enabled = enabled;
+                    account.text_auto_switch_enabled = enabled;
+                }
+                if let Some(enabled) = image_auto_switch_enabled {
+                    acc.image_auto_switch_enabled = enabled;
+                    account.image_auto_switch_enabled = enabled;
+                }
             }
-            if let Some(enabled) = text_auto_switch_enabled {
-                acc.text_auto_switch_enabled = enabled;
-                account.text_auto_switch_enabled = enabled;
+            if let Some(ref node) = normalized_node {
+                let _ = store.set_proxy_node_for_account(&account.id, Some(node.clone()));
+                account.proxy_node = Some(node.clone());
             }
-            if let Some(enabled) = image_auto_switch_enabled {
-                acc.image_auto_switch_enabled = enabled;
-                account.image_auto_switch_enabled = enabled;
-            }
-        }
-        if let Some(ref node) = normalized_node {
-            let _ = store.set_proxy_node_for_account(&account.id, Some(node.clone()));
-            account.proxy_node = Some(node.clone());
-        }
 
-        store.save()?;
-        let should_push = account::pushes_to_server(&store.settings.remote_mode);
-        (account, should_push)
+            store.save()?;
+            let should_push = account::pushes_to_server(&store.settings.remote_mode);
+            (account, should_push, false)
+        }
     };
+
+    if is_reauth {
+        if is_client_mode {
+            let (url, secret) = client_settings_snapshot(state).await?;
+            match remote_client::upsert_account(&url, &secret, &account).await {
+                Ok(outcome) => println!(
+                    "[Reauth] 已推送重新授权的账号到 Server：id={} action={}",
+                    outcome.id, outcome.upserted
+                ),
+                Err(e) => eprintln!("[Reauth] 推送重新授权的账号到 Server 失败: {}", e),
+            }
+        }
+        let _ = app.emit("accounts-updated", ());
+        crate::tray::update_tray_menu(app);
+        return Ok(account);
+    }
 
     if is_client_mode {
         let (url, secret) = client_settings_snapshot(state).await?;
@@ -1608,6 +1643,7 @@ async fn finalize_oauth_login(
     image_priority: Option<i32>,
     text_auto_switch_enabled: Option<bool>,
     image_auto_switch_enabled: Option<bool>,
+    reauth_account_id: Option<String>,
 ) -> Result<Account, String> {
     let normalized_node = proxy_node
         .map(|s| s.trim().to_string())
@@ -1626,6 +1662,7 @@ async fn finalize_oauth_login(
         image_priority,
         text_auto_switch_enabled,
         image_auto_switch_enabled,
+        reauth_account_id.filter(|id| !id.trim().is_empty()),
     )
     .await
 }
