@@ -95,15 +95,20 @@ impl ImageLimits {
             if block.resets_at <= now {
                 continue;
             }
+            let observed_at = self.usage.get(id).map(|u| u.observed_at);
+            // A block saved without its window length is still a weekly one when, at the time it
+            // was observed, it had longer left to run than any 24h dedicated pool could.
+            let unknown_window_longer_than_a_day = block.limit_window_minutes.is_none()
+                && observed_at.is_some_and(|obs| block.resets_at - obs > 26 * 3600);
             let is_weekly_block = block.limit_window_minutes.is_some_and(|m| m >= 3 * 24 * 60)
-                || (hint.is_weekly_only_pro && block.limit_window_minutes.is_none());
+                || (hint.is_weekly_only_pro && block.limit_window_minutes.is_none())
+                || unknown_window_longer_than_a_day;
             if !is_weekly_block || hint.weekly_left < 50.0 {
                 continue;
             }
             let reset_moved_forward = hint
                 .weekly_reset_at
                 .is_some_and(|r| r > block.resets_at + SAME_WINDOW_RESET_SLACK_SECS);
-            let observed_at = self.usage.get(id).map(|u| u.observed_at);
             let refreshed_after_block = observed_at.is_some_and(|obs| hint.updated_at > obs + 30);
             if reset_moved_forward || refreshed_after_block {
                 to_clear.push((id.clone(), hint.weekly_left));
@@ -3181,5 +3186,41 @@ mod tests {
         assert!(limits.blocked_until("pro_reset", now).is_none());
         assert!(limits.usage.get("pro_reset").is_none());
         assert!(limits.blocked_until("team_24h", now).is_some());
+    }
+
+    #[test]
+    fn reconcile_quota_resets_clears_dual_window_block_saved_without_window() {
+        let now = 1_797_970_000;
+        let mut limits = ImageLimits::default();
+        // Plus account limited on 12-20 until 12-25, the block saved with no window length.
+        let observed = now - 3 * 86400;
+        for (id, resets_at) in [("plus_week", now + 2 * 86400), ("plus_day", now + 3600)] {
+            limits.accounts.insert(id.into(), ImageLimit { resets_at, limit_window_minutes: None });
+            limits.usage.insert(
+                id.into(),
+                ImageUsage {
+                    used_percent: 100.0,
+                    reset_at: Some(resets_at),
+                    window_minutes: None,
+                    observed_at: if id == "plus_week" { observed } else { now - 20 * 3600 },
+                },
+            );
+        }
+        let mut hints = BTreeMap::new();
+        for id in ["plus_week", "plus_day"] {
+            hints.insert(
+                id.into(),
+                QuotaResetHint {
+                    weekly_reset_at: Some(now + 5 * 86400),
+                    weekly_left: 52.0,
+                    updated_at: now - 60,
+                    is_weekly_only_pro: false,
+                },
+            );
+        }
+        assert_eq!(limits.reconcile_quota_resets(&hints, now), 1);
+        assert!(limits.blocked_until("plus_week", now).is_none());
+        // Ran under 24h from when it was seen: may be a dedicated pool, keep it.
+        assert!(limits.blocked_until("plus_day", now).is_some());
     }
 }
