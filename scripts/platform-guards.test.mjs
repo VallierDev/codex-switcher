@@ -35,3 +35,18 @@ test('repeated launches reuse the main window before account state and services 
   assert.ok(run.includes('app.deep_link().on_open_url'));
   assert.ok(run.includes('api.prevent_close();'));
 });
+
+test('Linux selects CPU rendering before Tauri starts and recovers only the main WebView', () => {
+  const source = fs.readFileSync('src-tauri/src/lib.rs', 'utf8');
+  const run = source.slice(source.indexOf('pub fn run()'));
+  const configure = run.indexOf('graphics::configure_before_startup()');
+  assert.ok(configure >= 0 && configure < run.indexOf('tauri::Builder::default()'));
+  assert.match(run, /get_webview_window\("main"\)\s*\{\s*graphics::watch_main_window\(&window\)/);
+
+  const graphics = fs.readFileSync('src-tauri/src/graphics.rs', 'utf8');
+  // 切换运行中窗口的加速策略可能导致隐藏的 WebKit 窗口在首次显示时崩溃。
+  assert.doesNotMatch(graphics, /set_hardware_acceleration_policy|\.restart\(/);
+  assert.match(graphics, /connect_web_process_terminated/);
+  assert.match(graphics, /view\.reload\(\)/);
+  assert.doesNotMatch(graphics.slice(graphics.indexOf('#[tauri::command]')), /set_var\(|with_webview\(/);
+});

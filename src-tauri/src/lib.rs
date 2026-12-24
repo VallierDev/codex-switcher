@@ -36,6 +36,7 @@ mod concurrency;
 mod account_limit;
 mod client_identity;
 mod deep_link;
+mod graphics;
 mod i18n;
 mod ide_control;
 pub mod kimi_quota;
@@ -63,6 +64,7 @@ pub mod sentinel;
 mod session_affinity;
 mod session_import;
 mod session_routes;
+mod tool_previews;
 mod skills;
 mod skills_pull;
 mod startup;
@@ -632,8 +634,11 @@ fn update_settings(
             store.settings.proxy_allow_lan,
             store.settings.remote_mode.clone(),
         );
-        store.settings = settings.clone();
-        store.save()?;
+        let previous = std::mem::replace(&mut store.settings, settings.clone());
+        if let Err(error) = store.save() {
+            store.settings = previous;
+            return Err(error);
+        }
         prev
     };
 
@@ -5896,10 +5901,7 @@ fn get_session_bindings(
 async fn list_session_routes(
     state: State<'_, AppState>,
 ) -> Result<Vec<session_routes::SessionRoute>, String> {
-    let store = state
-        .session_routes
-        .lock()
-        .map_err(|e| format!("session_routes lock: {}", e))?;
+    let store = session_routes::SessionRoutesStore::lock(&state.session_routes);
     Ok(store.list())
 }
 
@@ -5916,13 +5918,8 @@ async fn add_session_route(
     label: Option<String>,
 ) -> Result<session_routes::SessionRoute, String> {
     let route = {
-        let mut store = state
-            .session_routes
-            .lock()
-            .map_err(|e| format!("session_routes lock: {}", e))?;
-        let route = store.add(session_id, account_id, label);
-        store.save()?;
-        route
+        let mut store = session_routes::SessionRoutesStore::lock(&state.session_routes);
+        store.edit(|next| Ok(next.add(session_id, account_id, label)))?
     };
     state.ws_disconnect.notify_waiters();
     Ok(route)
@@ -5932,14 +5929,13 @@ async fn add_session_route(
 #[tauri::command]
 async fn delete_session_route(state: State<'_, AppState>, id: String) -> Result<(), String> {
     {
-        let mut store = state
-            .session_routes
-            .lock()
-            .map_err(|e| format!("session_routes lock: {}", e))?;
-        if !store.delete(&id) {
-            return Err(format!("session route 不存在: {}", id));
-        }
-        store.save()?;
+        let mut store = session_routes::SessionRoutesStore::lock(&state.session_routes);
+        store.edit(|next| {
+            if !next.delete(&id) {
+                return Err(format!("session route 不存在: {}", id));
+            }
+            Ok(())
+        })?;
     }
     state.ws_disconnect.notify_waiters();
     Ok(())
@@ -5953,14 +5949,13 @@ async fn toggle_session_route(
     enabled: bool,
 ) -> Result<(), String> {
     {
-        let mut store = state
-            .session_routes
-            .lock()
-            .map_err(|e| format!("session_routes lock: {}", e))?;
-        if !store.toggle(&id, enabled) {
-            return Err(format!("session route 不存在: {}", id));
-        }
-        store.save()?;
+        let mut store = session_routes::SessionRoutesStore::lock(&state.session_routes);
+        store.edit(|next| {
+            if !next.toggle(&id, enabled) {
+                return Err(format!("session route 不存在: {}", id));
+            }
+            Ok(())
+        })?;
     }
     state.ws_disconnect.notify_waiters();
     Ok(())
@@ -5973,14 +5968,13 @@ async fn update_session_route_label(
     id: String,
     label: Option<String>,
 ) -> Result<(), String> {
-    let mut store = state
-        .session_routes
-        .lock()
-        .map_err(|e| format!("session_routes lock: {}", e))?;
-    if !store.update_label(&id, label) {
-        return Err(format!("session route 不存在: {}", id));
-    }
-    store.save()?;
+    let mut store = session_routes::SessionRoutesStore::lock(&state.session_routes);
+    store.edit(|next| {
+        if !next.update_label(&id, label) {
+            return Err(format!("session route 不存在: {}", id));
+        }
+        Ok(())
+    })?;
     // label 改名不影响路由匹配，不需要踢 WS
     Ok(())
 }
@@ -7241,6 +7235,9 @@ fn restore_anchor_disk_on_exit(reason: &str) {
 }
 
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    graphics::configure_before_startup();
+
     // 把 stdout/stderr 重定向到 ~/.codex-switcher/proxy.log
     // 兼容 GUI 启动（Mac App double-click / Tauri build），让所有 println! / eprintln! 落盘
     if let Some(home) = dirs::home_dir() {
@@ -7283,6 +7280,10 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_deep_link::init())
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                graphics::watch_main_window(&window);
+            }
             app.manage(AppState::new());
             // ── Deep link 监听：codexswitch:// + ccswitch:// ──
             // 收到 URL 后解析，把结果 emit 到前端"deep-link://import-pending"事件，
@@ -7624,6 +7625,8 @@ pub fn run() {
             refresh_antigravity_quota,
             reload_ide_windows,
             get_settings,
+            graphics::get_graphics_status,
+            graphics::set_graphics_compatibility,
             startup::get_autostart_status,
             startup::set_autostart_enabled,
             update_settings,
@@ -7650,6 +7653,9 @@ pub fn run() {
             toggle_session_route,
             update_session_route_label,
             list_codex_sessions,
+            codex_sessions::list_preview_chats,
+            tool_previews::get_tool_previews,
+            tool_previews::save_tool_previews,
             detect_active_codex_session,
             force_auth_resync,
             get_switch_history,

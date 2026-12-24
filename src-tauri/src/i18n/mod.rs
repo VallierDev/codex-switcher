@@ -10,7 +10,26 @@ use zh_cn::ChineseLocale;
 
 pub const APP_NAME: &str = "Codex Switcher";
 
+#[cfg(target_os = "linux")]
+pub struct GraphicsLabels {
+    pub menu: &'static str,
+    pub normal: &'static str,
+    pub compat: &'static str,
+    pub saved: &'static str,
+    pub failed: &'static str,
+    pub enabled: &'static str,
+    pub disabled: &'static str,
+    pub unchanged: &'static str,
+}
+
+#[cfg(target_os = "linux")]
+pub fn graphics() -> GraphicsLabels {
+    active_locale().graphics()
+}
+
 trait BackendLocale: Sync {
+    #[cfg(target_os = "linux")]
+    fn graphics(&self) -> GraphicsLabels;
     fn oauth_success_html(&self) -> &'static str;
     fn oauth_failure_response(&self) -> &'static str;
     fn tray_tooltip_logged_out(&self) -> String;
