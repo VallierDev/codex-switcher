@@ -1115,99 +1115,7 @@ async fn handle_upsert(state: &ApiState, req: Request<Incoming>) -> Response<Res
         let mut to_write = incoming;
         to_write.id = final_id.clone();
         if let Some(old) = store.accounts.get(&final_id) {
-            // The atomic /rotation endpoint owns these flags, not stale upserts.
-            to_write.text_auto_switch_enabled=old.text_auto_switch_enabled;
-            to_write.image_auto_switch_enabled=old.image_auto_switch_enabled;
-            to_write.routing_prefs_revision=old.routing_prefs_revision;
-            // Client 只保存 Google 账号的无密钥镜像。用户在 Client 修改备注/
-            // 到期日或手动点“推送 Server”时，普通 upsert 也可能被触发。
-            // Server 是 Google refresh token 的唯一写者：无 token 镜像只允许更新
-            // 非密钥字段，绝不能覆盖 Server 上的认证材料。
-            if old.is_antigravity_oauth()
-                && to_write.is_antigravity_oauth()
-                && to_write
-                    .auth_json
-                    .pointer("/tokens/refresh_token")
-                    .and_then(Value::as_str)
-                    .is_none()
-            {
-                let incoming_quotas = to_write.auth_json.get("model_quotas").cloned();
-                to_write.auth_json = old.auth_json.clone();
-                if let (Some(quotas), Some(object)) =
-                    (incoming_quotas, to_write.auth_json.as_object_mut())
-                {
-                    object.insert("model_quotas".to_string(), quotas);
-                }
-                to_write.refresh_token = old.refresh_token.clone();
-            }
-            if action == "merged" {
-                to_write.created_at = old.created_at.clone();
-                if to_write.notes.is_none() {
-                    to_write.notes = old.notes.clone();
-                }
-                if to_write.account_expires_at.is_none() {
-                    to_write.account_expires_at = old.account_expires_at.clone();
-                }
-                if to_write.workspace_name.is_none() {
-                    to_write.workspace_name = old.workspace_name.clone();
-                }
-                if to_write.workspace_role.is_none() {
-                    to_write.workspace_role = old.workspace_role.clone();
-                }
-                if to_write.empty_response_streak == 0 && old.empty_response_streak > 0 {
-                    to_write.empty_response_streak = old.empty_response_streak;
-                    to_write.last_empty_response_at = old.last_empty_response_at;
-                }
-                if to_write.routing_override.is_none() {
-                    to_write.routing_override = old.routing_override.clone();
-                }
-                if to_write.proxy_node.is_none() {
-                    to_write.proxy_node = old.proxy_node.clone();
-                }
-                if to_write.image_priority == 0 && old.image_priority != 0 {
-                    to_write.image_priority = old.image_priority;
-                }
-                if to_write.image_max_concurrency.is_none() && old.image_max_concurrency.is_some() {
-                    to_write.image_max_concurrency = old.image_max_concurrency;
-                }
-                if to_write.image_text_fallback_max_concurrency.is_none() {
-                    // Server-only setting: client account pushes never carry it.
-                    to_write.image_text_fallback_max_concurrency = old.image_text_fallback_max_concurrency;
-                    to_write.image_text_fallback_parallel = old.image_text_fallback_parallel;
-                }
-                if to_write.min_weekly_left_pct.is_none() && old.min_weekly_left_pct.is_some() {
-                    to_write.min_weekly_left_pct = old.min_weekly_left_pct;
-                }
-                crate::model_integrity::merge_newer(
-                    &mut to_write.model_integrity,
-                    old.model_integrity.as_ref(),
-                );
-                if to_write.proxy_error_streak == 0
-                    && old.proxy_error_streak > 0
-                    && to_write.proxy_node == old.proxy_node
-                {
-                    to_write.proxy_error_streak = old.proxy_error_streak;
-                    to_write.last_proxy_error_at = old.last_proxy_error_at;
-                    to_write.last_proxy_error = old.last_proxy_error.clone();
-                }
-                // identity merge 代表旧账号换 id/重新导入；新客户端没有显式配置时，
-                // 保留 Server 上已经启用的开关。普通同-id update 接受客户端开关，
-                // 所以用户仍可以正常关闭。
-                if !to_write.window_priming.configured
-                    && !to_write.window_priming.enabled()
-                    && old.window_priming.enabled()
-                {
-                    to_write.window_priming.five_hour_enabled =
-                        old.window_priming.five_hour_enabled;
-                    to_write.window_priming.weekly_enabled = old.window_priming.weekly_enabled;
-                }
-            }
-
-            // last_* 是 Server 执行真实请求前写入的防重水位，只能单调向前。
-            // client 可能在下一次 /quotas 同步前推来旧 Account，绝不能回滚水位后再发一次。
-            to_write
-                .window_priming
-                .merge_runtime_watermarks_from(&old.window_priming);
+            preserve_existing_on_upsert(&mut to_write, old, action);
         } else if to_write.is_antigravity_oauth()
             && to_write
                 .auth_json
@@ -1458,6 +1366,105 @@ async fn handle_upsert(state: &ApiState, req: Request<Incoming>) -> Response<Res
         Ok(v) => resp_with_body(StatusCode::OK, v),
         Err(e) => err_resp(format!("序列化响应失败: {}", e)),
     }
+}
+
+/// 在 upsert 写回已有账号前，保留 Server 权威字段与单调演进状态。
+/// `updated`（同 id 推送，如 client 重新授权）与 `merged`（同身份合并）都需要保护
+/// Server 独有配置与较新的状态；`merged` 额外保留本地可能缺省的元信息。
+fn preserve_existing_on_upsert(to_write: &mut Account, old: &Account, action: &str) {
+    // The atomic /rotation endpoint owns these flags, not stale upserts.
+    to_write.text_auto_switch_enabled = old.text_auto_switch_enabled;
+    to_write.image_auto_switch_enabled = old.image_auto_switch_enabled;
+    to_write.routing_prefs_revision = old.routing_prefs_revision;
+    // Server-only setting: client account pushes never carry it, including same-id reauth updates.
+    if to_write.image_text_fallback_max_concurrency.is_none() {
+        to_write.image_text_fallback_max_concurrency = old.image_text_fallback_max_concurrency;
+        to_write.image_text_fallback_parallel = old.image_text_fallback_parallel;
+    }
+    // Keep whichever model integrity verdict is newer across both updated and merged upserts.
+    crate::model_integrity::merge_newer(
+        &mut to_write.model_integrity,
+        old.model_integrity.as_ref(),
+    );
+    // Client 只保存 Google 账号的无密钥镜像。用户在 Client 修改备注/
+    // 到期日或手动点“推送 Server”时，普通 upsert 也可能被触发。
+    // Server 是 Google refresh token 的唯一写者：无 token 镜像只允许更新
+    // 非密钥字段，绝不能覆盖 Server 上的认证材料。
+    if old.is_antigravity_oauth()
+        && to_write.is_antigravity_oauth()
+        && to_write
+            .auth_json
+            .pointer("/tokens/refresh_token")
+            .and_then(Value::as_str)
+            .is_none()
+    {
+        let incoming_quotas = to_write.auth_json.get("model_quotas").cloned();
+        to_write.auth_json = old.auth_json.clone();
+        if let (Some(quotas), Some(object)) =
+            (incoming_quotas, to_write.auth_json.as_object_mut())
+        {
+            object.insert("model_quotas".to_string(), quotas);
+        }
+        to_write.refresh_token = old.refresh_token.clone();
+    }
+    if action == "merged" {
+        to_write.created_at = old.created_at.clone();
+        if to_write.notes.is_none() {
+            to_write.notes = old.notes.clone();
+        }
+        if to_write.account_expires_at.is_none() {
+            to_write.account_expires_at = old.account_expires_at.clone();
+        }
+        if to_write.workspace_name.is_none() {
+            to_write.workspace_name = old.workspace_name.clone();
+        }
+        if to_write.workspace_role.is_none() {
+            to_write.workspace_role = old.workspace_role.clone();
+        }
+        if to_write.empty_response_streak == 0 && old.empty_response_streak > 0 {
+            to_write.empty_response_streak = old.empty_response_streak;
+            to_write.last_empty_response_at = old.last_empty_response_at;
+        }
+        if to_write.routing_override.is_none() {
+            to_write.routing_override = old.routing_override.clone();
+        }
+        if to_write.proxy_node.is_none() {
+            to_write.proxy_node = old.proxy_node.clone();
+        }
+        if to_write.image_priority == 0 && old.image_priority != 0 {
+            to_write.image_priority = old.image_priority;
+        }
+        if to_write.image_max_concurrency.is_none() && old.image_max_concurrency.is_some() {
+            to_write.image_max_concurrency = old.image_max_concurrency;
+        }
+        if to_write.min_weekly_left_pct.is_none() && old.min_weekly_left_pct.is_some() {
+            to_write.min_weekly_left_pct = old.min_weekly_left_pct;
+        }
+        if to_write.proxy_error_streak == 0
+            && old.proxy_error_streak > 0
+            && to_write.proxy_node == old.proxy_node
+        {
+            to_write.proxy_error_streak = old.proxy_error_streak;
+            to_write.last_proxy_error_at = old.last_proxy_error_at;
+            to_write.last_proxy_error = old.last_proxy_error.clone();
+        }
+        // identity merge 代表旧账号换 id/重新导入；新客户端没有显式配置时，
+        // 保留 Server 上已经启用的开关。普通同-id update 接受客户端开关，
+        // 所以用户仍可以正常关闭。
+        if !to_write.window_priming.configured
+            && !to_write.window_priming.enabled()
+            && old.window_priming.enabled()
+        {
+            to_write.window_priming.five_hour_enabled = old.window_priming.five_hour_enabled;
+            to_write.window_priming.weekly_enabled = old.window_priming.weekly_enabled;
+        }
+    }
+
+    // last_* 是 Server 执行真实请求前写入的防重水位，只能单调向前。
+    // client 可能在下一次 /quotas 同步前推来旧 Account，绝不能回滚水位后再发一次。
+    to_write
+        .window_priming
+        .merge_runtime_watermarks_from(&old.window_priming);
 }
 
 /// 直接 upsert 到 accounts HashMap
@@ -2119,5 +2126,77 @@ mod google_quota_tests {
             store.accounts[&account.id].auth_json["tokens"]["refresh_token"],
             "test-rt"
         );
+    }
+}
+
+#[cfg(test)]
+mod upsert_preserve_tests {
+    use super::*;
+    use crate::model_integrity::{IntegrityStatus, ModelIntegrity};
+
+    fn sample_oauth_account() -> Account {
+        let mut store = AccountStore::default();
+        store.add_account(
+            "nimeitao@qq.com".into(),
+            json!({"tokens": {"access_token": "eyJ-test", "account_id": "acct-1"}}),
+            None,
+        )
+    }
+
+    #[test]
+    fn updated_upsert_preserves_server_text_fallback_and_newer_model_integrity() {
+        let mut old = sample_oauth_account();
+        old.image_text_fallback_max_concurrency = Some(12);
+        old.image_text_fallback_parallel = true;
+        old.model_integrity = Some(ModelIntegrity {
+            status: IntegrityStatus::Downgraded,
+            model: "gpt-6.3-astra".into(),
+            checked_at: 200,
+            detail: "音频探测被拒绝".into(),
+        });
+
+        // Simulate a client reauth push (same id -> "updated") without server-only fallback fields.
+        let mut incoming = sample_oauth_account();
+        incoming.id = old.id.clone();
+        incoming.image_text_fallback_max_concurrency = None;
+        incoming.image_text_fallback_parallel = false;
+        incoming.model_integrity = None;
+
+        preserve_existing_on_upsert(&mut incoming, &old, "updated");
+
+        assert_eq!(incoming.image_text_fallback_max_concurrency, Some(12));
+        assert!(incoming.image_text_fallback_parallel);
+        assert_eq!(incoming.model_integrity, old.model_integrity);
+
+        // A newer client verdict must still win over an older server verdict.
+        let mut newer = sample_oauth_account();
+        newer.id = old.id.clone();
+        newer.model_integrity = Some(ModelIntegrity {
+            status: IntegrityStatus::Genuine,
+            model: "gpt-6.3-astra".into(),
+            checked_at: 300,
+            detail: "音频探测通过".into(),
+        });
+        preserve_existing_on_upsert(&mut newer, &old, "updated");
+        assert_eq!(
+            newer.model_integrity.as_ref().map(|m| (m.status, m.checked_at)),
+            Some((IntegrityStatus::Genuine, 300))
+        );
+    }
+
+    #[test]
+    fn merged_upsert_keeps_existing_fallback_and_metadata() {
+        let mut old = sample_oauth_account();
+        old.notes = Some("keep-note".into());
+        old.image_text_fallback_max_concurrency = Some(2);
+        old.image_text_fallback_parallel = true;
+
+        let mut incoming = sample_oauth_account();
+        incoming.id = old.id.clone();
+        preserve_existing_on_upsert(&mut incoming, &old, "merged");
+
+        assert_eq!(incoming.notes.as_deref(), Some("keep-note"));
+        assert_eq!(incoming.image_text_fallback_max_concurrency, Some(2));
+        assert!(incoming.image_text_fallback_parallel);
     }
 }
